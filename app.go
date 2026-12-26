@@ -40,6 +40,7 @@ func (a *App) startup(ctx context.Context) {
 		runtime.MessageDialog(ctx, runtime.MessageDialogOptions{Type: runtime.ErrorDialog, Title: "Mixthree ne peut pas démarrer", Message: err.Error()})
 		os.Exit(1) // without touching a library we could not read
 	}
+	a.lib.add(os.Args[1:]) // Mixthree folder... imports from a terminal
 	runtime.OnFileDrop(ctx, func(_, _ int, paths []string) { a.lib.add(paths) })
 	go a.feedDecks()
 	go a.autosave()
@@ -164,8 +165,8 @@ func (a *App) replan() {
 	a.engine.replan(slices.Clone(a.items))
 }
 
-// ServeHTTP gives the interface waveforms and covers.
-func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+// serve gives the interface waveforms and covers.
+func (a *App) serve(w http.ResponseWriter, r *http.Request) {
 	kind, id, _ := strings.Cut(strings.Trim(r.URL.Path, "/"), "/")
 	t := a.lib.get(id)
 	if t == nil {

@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -187,7 +188,11 @@ func (l *Library) worker() {
 		}
 		delete(l.queued, p)
 		l.progress.Done++
+		idle := l.progress.Done == l.progress.Total
 		l.mu.Unlock()
+		if idle {
+			debug.FreeOSMemory() // a big import leaves gigabytes behind
+		}
 	}
 }
 

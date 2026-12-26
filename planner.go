@@ -227,12 +227,22 @@ func (p Plan) valid(a, b grid) bool {
 	return aEnd <= len(a.bars) && bEnd < len(b.bars) && (p.Style == styleBlend || p.Style == styleFilter || p.Style == styleCut)
 }
 
+// tedium is the price of repeating a loop: small up to four times, then steep.
+func tedium(bars, loop int) float64 {
+	n := float64(bars) / float64(loop)
+	return 0.02*n + 0.1*math.Max(0, n-4)
+}
+
 func (p Plan) score(a, b grid) float64 {
 	n := float64(p.Bars)
 	s := 1.3*math.Min(0.95, float64(p.AOut)/float64(len(a.bars))) - 1.2*float64(p.BIn)/float64(len(b.bars))
 	bMean := 0.0
 	for j := 0; j < p.Bars; j++ {
 		ba := a.bars[p.aBar(j)]
+		if j > 0 { // the outgoing track should hold steady under the new one: a loop does that best
+			prev := a.bars[p.aBar(j-1)]
+			s -= 0.8 * (math.Abs(ba.Energy-prev.Energy) + math.Abs(ba.Low-prev.Low)) / n
+		}
 		if p.Style != styleCut {
 			bb := b.bars[p.bBar(j)]
 			bMean += bb.Energy / n
@@ -256,10 +266,10 @@ func (p Plan) score(a, b grid) float64 {
 	s += 0.9 * math.Max(0, mean(b.bars, after, after+4, energy)-bMean) // land on the drop
 	if p.ALoop > 0 {
 		l := p.AOut + p.APlay
-		s -= 0.2 + 1.2*mean(a.bars, l, l+p.ALoop, vocal) + 0.5*float64(p.Bars-p.APlay)/float64(p.ALoop)/16
+		s -= 0.6*mean(a.bars, l, l+p.ALoop, vocal) + tedium(p.Bars-p.APlay, p.ALoop)
 	}
 	if p.BLoop > 0 {
-		s -= 0.2 + 1.2*mean(b.bars, p.BIn, p.BIn+p.BLoop, vocal) + 0.5*n/float64(p.BLoop)/16
+		s -= 0.05 + 0.6*mean(b.bars, p.BIn, p.BIn+p.BLoop, vocal) + tedium(p.Bars, p.BLoop)
 	}
 	if p.Style == styleBlend {
 		s += 0.3 * math.Log2(n/8)
@@ -299,6 +309,9 @@ func planTransition(a, b, next *Track, since float64, edit *Plan) (tr Transition
 						for _, in := range bIns {
 							for _, bl := range bLoops {
 								p := Plan{style, n, out, in, al[0], al[1], bl}
+								if al[0] > 0 && al[0] >= n-al[1] && style != styleCut || bl >= n { // would not repeat
+									continue
+								}
 								if !p.valid(ga, gb) {
 									continue
 								}

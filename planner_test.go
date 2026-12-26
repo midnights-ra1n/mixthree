@@ -1,8 +1,10 @@
 package main
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 )
 
@@ -70,5 +72,36 @@ func TestLyricsRaiseVocalLevel(t *testing.T) {
 	tr.applyLyrics()
 	if len(tr.Lyrics) != 4 || tr.Bars[1].Vocal != 0 || tr.Bars[2].Vocal != 0.9 || tr.Bars[3].Vocal != 0 {
 		t.Errorf("%+v %+v", tr.Lyrics, tr.Bars)
+	}
+}
+
+func TestShortOutroIsLooped(t *testing.T) {
+	a, _ := testTrack("a", 124, 0, 0, 72)
+	b, _ := testTrack("b", 124, 0, 0, 72)
+	for i := range a.Bars { // sung throughout, apart from the last four bars
+		a.Bars[i].Vocal = 0.9
+		if i >= 68 {
+			a.Bars[i].Vocal = 0
+		}
+	}
+	if tr, ok := planTransition(a, b, nil, 0, nil); !ok || tr.ALoop == 0 || tr.AOut < 64 {
+		t.Errorf("expected a loop on the outro: %+v", tr.Plan)
+	}
+}
+
+// MIXTHREE_LIB=/path/library.json go test -run RealLibrary -v
+func TestRealLibrary(t *testing.T) {
+	b, err := os.ReadFile(os.Getenv("MIXTHREE_LIB"))
+	if err != nil {
+		t.Skip("MIXTHREE_LIB not set")
+	}
+	var st savedState
+	if err := json.Unmarshal(b, &st); err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range planSet(orderTracks(st.Tracks, false), nil, true) {
+		if n := it.Next; n != nil {
+			t.Logf("%-32.32s %5.1f %s out %4.0f/%4.0f in %3.0f %+v layer %v", it.Track.Title, it.Track.BPM, map[bool]string{true: "min", false: "maj"}[it.Track.Key >= 12], n.AStart, it.Track.Duration, n.BStart, n.Plan, n.Layer != nil)
+		}
 	}
 }
