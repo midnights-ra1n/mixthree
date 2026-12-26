@@ -95,7 +95,7 @@ func TestLeavesFromChorusToChorusWhenTracksFit(t *testing.T) {
 	}
 }
 
-func TestShortOutroIsLooped(t *testing.T) {
+func TestDoesNotCutTheSinger(t *testing.T) {
 	a, _ := testTrack("a", 124, 0, 0, 72)
 	b, _ := testTrack("b", 124, 0, 0, 72)
 	for i := range a.Bars { // sung throughout, apart from the last four bars
@@ -104,8 +104,14 @@ func TestShortOutroIsLooped(t *testing.T) {
 			a.Bars[i].Vocal = 0
 		}
 	}
-	if tr, ok := planTransition(a, b, nil, 0, nil, nil); !ok || tr.ALoop == 0 || tr.AOut+tr.APlay < 64 {
-		t.Errorf("expected a loop on the outro: %+v", tr.Plan)
+	tr, ok := planTransition(a, b, nil, 0, nil, nil)
+	if !ok {
+		t.Fatal("no plan")
+	}
+	for j := tr.Bars * 3 / 4; j < tr.Bars; j++ {
+		if a.Bars[tr.aBar(j)].Vocal > 0 {
+			t.Errorf("fades out over the voice at bar %d of %+v", j, tr.Plan)
+		}
 	}
 }
 
