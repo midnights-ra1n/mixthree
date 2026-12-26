@@ -42,6 +42,7 @@ button {
 button:hover:not(:disabled) { border-color: var(--ink); }
 button:active:not(:disabled) { background: var(--panel); }
 button:disabled { color: var(--mute); }
+button.main:disabled { background: var(--panel); border-color: var(--line); color: var(--mute); }
 button.main, button[aria-pressed="true"] { background: var(--ink); border-color: var(--ink); color: var(--on-ink); }
 button.quiet { border-color: transparent; background: none; padding: 0 6px; }
 :focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
@@ -93,7 +94,7 @@ main > section { display: flex; flex-direction: column; min-height: 0; backgroun
 .tools { display: flex; align-items: center; gap: 12px; padding: 10px 12px; }
 h2 { font: 700 21px/1 var(--display); padding-top: 4px; }
 #search { flex: 1; min-width: 90px; height: 28px; padding: 0 10px; border: 1px solid var(--line); border-radius: 5px; background: var(--field); }
-#setInfo { flex: 1; color: var(--soft); font-size: 12px; }
+#setInfo { flex: 1; font-variant-numeric: tabular-nums; color: var(--soft); font-size: 12px; }
 .scroll { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: none; }
 #progress { padding: 0 12px 8px; font-size: 12px; color: var(--soft); }
 #progress div { height: 3px; margin-bottom: 4px; background: linear-gradient(var(--ink), var(--ink)) no-repeat 0/0% var(--plate); }

@@ -41,6 +41,9 @@ const clock = s => { s = Math.max(0, Math.round(s)); return Math.floor(s / 60) +
 const num = (x, d = 1) => x.toLocaleString('fr-FR', { maximumFractionDigits: d });
 const plural = (n, w) => `${n.toLocaleString('fr-FR')} ${w}${n > 1 ? (w.endsWith('u') ? 'x' : 's') : ''}`;
 
+// WebKit drops a click when the text under it is replaced between press and release, so never rewrite it as is.
+const setText = (node, text) => { if (node.textContent !== text) node.textContent = text; };
+
 let toastTimer;
 function toast(msg) {
   $('toast').textContent = msg;
@@ -171,7 +174,7 @@ const deckEls = [...LETTERS].map((letter, i) => {
     if (!t || e.button) return;
     d.canvas.setPointerCapture(e.pointerId);
     const box = d.canvas.getBoundingClientRect(), whole = e.clientY - box.top > box.height - OVERVIEW, start = d.pos;
-    const place = x => { d.scrub = Math.max(0, Math.min(t.duration, whole ? (x - box.left) / box.width * t.duration : start - (x - e.clientX) * view / box.width * state.decks[i].rate)); };
+    const place = x => { d.scrub = Math.max(0, Math.min(t.duration, whole ? (x - box.left - GUTTER) / (box.width - 2 * GUTTER) * t.duration : start - (x - e.clientX) * view / box.width * state.decks[i].rate)); };
     if (whole) place(e.clientX);
     d.canvas.onpointermove = m => place(m.clientX);
     d.canvas.onpointerup = d.canvas.onpointercancel = async u => {
@@ -189,7 +192,7 @@ const deckEls = [...LETTERS].map((letter, i) => {
   return d;
 });
 
-const OVERVIEW = 20;
+const OVERVIEW = 22, GUTTER = 50; // the strip under each lane, with elapsed and remaining time at its ends
 // The engine reports its position in small jumps: follow it at a steady pace, and jump only on a real one.
 function follow(d, s, now) {
   const dt = Math.min(0.1, (now - (d.at ?? now)) / 1000);
@@ -222,13 +225,13 @@ function paintDeck(i, now) {
   }
   d.root.classList.toggle('on', s.playing);
   d.root.classList.toggle('free', !t);
-  d.play.textContent = s.playing ? 'Pause' : 'Lire';
+  setText(d.play, s.playing ? 'Pause' : 'Lire');
   d.play.setAttribute('aria-pressed', s.playing);
   d.loops.forEach((b, k) => b.setAttribute('aria-pressed', !!t && s.looping && Math.abs(s.loopLen - [1, 4, 8, 16][k] * 60 / t.bpm) < 0.001));
   for (const k of d.knobs) if (document.activeElement !== k.input || !k.input.matches(':active')) k.input.value = s[k.k];
 
   const [g, w, h] = fit(d.canvas), wh = h - OVERVIEW, sec = view / w, x0 = Math.round(w * HEAD);
-  if (!t) { d.lyric.textContent = ''; return; }
+  if (!t) { setText(d.lyric, ''); return; }
   const pos = follow(d, s, now), next = state.next;
   const rate = s.playing ? s.rate : (i === state.nextDeck && next ? next.rate : 1), px = sec * rate;
   let head = pos, start = 0;
@@ -260,19 +263,29 @@ function paintDeck(i, now) {
   g.fillRect(x0 - 1, 0, 2, wh);
 
   // whole track, for finding one's way and jumping
-  const oy = h - OVERVIEW + 2, oh = OVERVIEW - 5, whole = t.duration / w, at = pos / whole;
-  drawWave(g, t, 0, w, oy, oh, 0, whole, whole);
-  drawVoice(g, t, 0, w, h - 2, 2, 0, whole);
+  const oy = h - OVERVIEW + 3, oh = OVERVIEW - 7, r = w - GUTTER, whole = t.duration / (r - GUTTER), at = GUTTER + pos / whole;
+  drawWave(g, t, GUTTER, r, oy, oh, 0, whole, whole);
+  drawVoice(g, t, GUTTER, r, h - 3, 2, 0, whole);
   g.fillStyle = 'rgb(0 0 0 / .6)';
-  g.fillRect(0, oy, at, oh);
+  g.fillRect(GUTTER, oy, at - GUTTER, oh);
   g.fillStyle = '#ff2d2d';
   g.fillRect(at - 1, oy - 1, 2, oh + 3);
+  // both from the same whole second, so they always add up to the track's length
+  const gone = Math.floor(pos), left = Math.max(0, Math.round(t.duration) - gone);
+  g.font = '700 16px "DIN Alternate"';
+  g.textBaseline = 'middle';
+  g.fillStyle = '#fff';
+  g.textAlign = 'left';
+  g.fillText(clock(gone), 7, h - OVERVIEW / 2);
+  g.fillStyle = s.playing && left <= 30 ? '#ff6b5e' : '#fff';
+  g.textAlign = 'right';
+  g.fillText('−' + clock(left), w - 7, h - OVERVIEW / 2);
   let words = '';
   if (s.playing) {
     const lines = detail(t.id)?.lyrics, line = lines?.findLast(l => l.t <= pos);
     if (line && pos - line.t < 8) words = line.text;
   }
-  if (d.lyric.textContent !== words) d.lyric.textContent = words;
+  setText(d.lyric, words);
 }
 
 function frame(now) {
@@ -284,6 +297,18 @@ function frame(now) {
   requestAnimationFrame(frame);
 }
 
+// Where the set stands, counting only what is heard of each track.
+let slots = new Map(), setLength = 0, setSummary = '';
+function paintSetTime() {
+  const slot = state.auto && slots.get(state.current);
+  if (!slot) return setText($('setInfo'), setSummary);
+  let gone = slot.at + (deckEls[state.curDeck].pos ?? 0) - slot.since;
+  if (state.mixing >= 0) gone = (slots.get(state.next.to)?.at ?? gone) + state.mixing * state.next.seconds;
+  gone = Math.floor(Math.max(0, Math.min(setLength, gone)));
+  setText($('setInfo'), `${longClock(gone)} passé, ${longClock(Math.round(setLength) - gone)} restant`);
+}
+const longClock = s => s < 3600 ? clock(s) : `${Math.floor(s / 3600)}:${String(Math.floor(s % 3600 / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+
 function paintStatus(now) {
   const n = state.next;
   let msg = '';
@@ -293,7 +318,8 @@ function paintStatus(now) {
     else if (n) msg = `Prochaine transition dans ${clock((n.aStart - c.pos - (c.playing ? (now - stateAt) / 1000 : 0)) / c.rate)} : ${byId.get(n.to)?.title ?? ''} sur le deck ${LETTERS[state.nextDeck]}`;
     else msg = 'Dernier titre du set';
   }
-  if ($('status').textContent !== msg) $('status').textContent = msg;
+  setText($('status'), msg);
+  paintSetTime();
 }
 
 // ---- library
@@ -323,7 +349,9 @@ function filtered() {
 }
 
 const ROW = 28;
+let drawn = '';
 function renderTable() {
+  drawn = '';
   shown = filtered();
   for (const th of $('heads').children) sort.col === th.dataset.col ? th.setAttribute('aria-sort', sort.dir > 0 ? 'ascending' : 'descending') : th.removeAttribute('aria-sort');
   renderRows();
@@ -333,6 +361,12 @@ function renderTable() {
 // Only the visible rows exist, so a library of thousands scrolls freely.
 function renderRows() {
   const box = $('tableBox'), a = Math.max(0, Math.floor(box.scrollTop / ROW) - 10), b = Math.min(shown.length, a + Math.ceil(box.clientHeight / ROW) + 20);
+  const range = a + '-' + b;
+  if (range === drawn) { // same rows: keep them, a click or double-click may be under way
+    for (const r of $('rows').children) if (r.dataset.id) r.setAttribute('aria-selected', selected.has(r.dataset.id));
+    return;
+  }
+  drawn = range;
   const gap = n => { const r = el('tr'); r.style.height = n * ROW + 'px'; r.setAttribute('aria-hidden', true); return r; };
   const rows = shown.slice(a, b).map(t => {
     const meter = el('span', { className: 'meter', title: Math.round(t.energy * 100) + ' %' });
@@ -341,6 +375,7 @@ function renderRows() {
     const tr = el('tr', { onclick: e => pick(t.id, e), ondblclick: () => loadFree(t.id) },
       cell(t.title), cell(t.artist), cell(t.genre), cell(num(t.bpm), 'n'), el('td', {}, keyChip(t.key)), el('td', {}, meter), cell(clock(t.duration), 'n'));
     if (t.confidence < 0.3) tr.children[3].append(el('span', { textContent: ' ?', title: 'Tempo incertain : vérifie-le' }));
+    tr.dataset.id = t.id;
     tr.setAttribute('aria-selected', selected.has(t.id));
     return tr;
   });
@@ -426,6 +461,7 @@ async function loadSet() { set = await api.Set() ?? []; renderSet(); renderSelec
 function renderSet() {
   const live = state?.current, rows = [];
   let total = 0, since = 0;
+  slots = new Map();
   set.forEach((s, i) => {
     const t = byId.get(s.id);
     if (!t) return;
@@ -437,6 +473,7 @@ function renderSet() {
         act('Lire', 'Lancer le set ici', () => go('StartSet', i)), act('↑', 'Monter', () => move(-1), i === 0), act('↓', 'Descendre', () => move(1), i === set.length - 1),
         act('×', 'Retirer du set', () => arrange(set.map(x => x.id).filter(x => x !== s.id)))))));
     const n = s.next;
+    slots.set(s.id, { at: total, since });
     total += (n ? n.aStart : t.duration) - since;
     since = n ? n.bStart : 0;
     if (!n) return;
@@ -456,7 +493,8 @@ function renderSet() {
   const top = $('items').scrollTop;
   $('items').replaceChildren(...rows);
   $('items').scrollTop = top;
-  $('setInfo').textContent = set.length ? `${plural(set.length, 'titre')}, ${total >= 3600 ? Math.floor(total / 3600) + ' h ' + String(Math.floor(total % 3600 / 60)).padStart(2, '0') : Math.round(total / 60) + ' min'}` : '';
+  setLength = total;
+  setSummary = set.length ? `${plural(set.length, 'titre')}, ${total >= 3600 ? Math.floor(total / 3600) + ' h ' + String(Math.floor(total % 3600 / 60)).padStart(2, '0') : Math.round(total / 60) + ' min'}` : '';
   $('run').disabled = !set.length && !state?.auto;
   renderEditor();
 }
@@ -561,11 +599,15 @@ $('build').onclick = async () => {
   loadSet();
 };
 
+let pressed = false; // redrawing a list under a pressed button would lose the click
+addEventListener('pointerdown', () => pressed = true, true);
+for (const type of ['pointerup', 'pointercancel', 'blur']) addEventListener(type, () => setTimeout(() => pressed = false), true);
+
 async function poll() {
   try {
     const s = await api.State(), was = state;
     state = s; stateAt = performance.now();
-    if (s.version !== version) {
+    if (s.version !== version && !pressed) {
       version = s.version;
       tracks = await api.Tracks() ?? [];
       byId = new Map(tracks.map(t => [t.id, t]));
@@ -576,9 +618,9 @@ async function poll() {
     } else if (!was || was.current !== s.current || was.auto !== s.auto) renderSet();
     if (!was || was.progress.done !== s.progress.done || was.progress.total !== s.progress.total) renderProgress(s.progress);
     if (s.notice) { toast(s.notice); loadSet(); }
-    $('run').textContent = s.auto ? 'Arrêter le set' : 'Lancer le set';
+    setText($('run'), s.auto ? 'Arrêter le set' : 'Lancer le set');
     $('pause').hidden = $('now').hidden = !s.auto;
-    $('pause').textContent = s.paused ? 'Reprendre' : 'Pause';
+    setText($('pause'), s.paused ? 'Reprendre' : 'Pause');
     $('now').disabled = s.mixing >= 0 || !s.next;
     $('four').checked = s.settings.decks === 4;
     $('online').checked = s.settings.onlineLyrics;
