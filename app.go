@@ -29,9 +29,11 @@ type App struct {
 	set      []string
 	items    []SetItem
 	edits    map[string]Plan
+	checks   map[string]Check
 	settings Settings
 	planned  int // library version the set was planned with
 	notice   string
+	plans    int
 }
 
 func (a *App) startup(ctx context.Context) {
@@ -43,6 +45,7 @@ func (a *App) startup(ctx context.Context) {
 	a.lib.add(os.Args[1:]) // Mixthree folder... imports from a terminal
 	runtime.OnFileDrop(ctx, func(_, _ int, paths []string) { a.importPaths(paths) })
 	go a.feedDecks()
+	go a.listenAhead()
 	go a.autosave()
 }
 
@@ -60,6 +63,7 @@ func (a *App) open() error {
 		return err
 	}
 	a.lib, a.set, a.edits, a.settings = lib, st.Set, st.Edits, st.Settings
+	a.checks = map[string]Check{}
 	if a.edits == nil {
 		a.edits = map[string]Plan{}
 	}
@@ -150,6 +154,57 @@ func (a *App) feedDecks() {
 	}
 }
 
+// listenAhead checks the coming transitions of a running set on their real sound, nearest first,
+// and replans when one needs correcting.
+func (a *App) listenAhead() {
+	var lastID string // consecutive transitions share a track
+	var lastPCM []int16
+	load := func(t *Track) []int16 {
+		if t.ID != lastID {
+			pcm, err := decode(t.Path)
+			if err != nil {
+				return nil // the deck loader reports unreadable files
+			}
+			lastID, lastPCM = t.ID, pcm
+		}
+		return lastPCM
+	}
+	for range time.Tick(300 * time.Millisecond) {
+		from, to, tr := a.unchecked()
+		if tr == nil {
+			lastID, lastPCM = "", nil
+			continue
+		}
+		var c Check
+		pa := load(from)
+		if pb := load(to); pa != nil && pb != nil {
+			plain := *tr
+			plain.BStart -= plain.Nudge
+			c = checkOverlap(from, to, pa, pb, &plain)
+		}
+		a.mu.Lock()
+		a.checks[checkKey(from, to, tr.Plan)] = c
+		a.replan()
+		a.mu.Unlock()
+	}
+}
+
+func (a *App) unchecked() (from, to *Track, tr *Transition) {
+	current := a.playingID()
+	if current == "" {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	i := slices.IndexFunc(a.items, func(it SetItem) bool { return it.ID == current })
+	for k := i; i >= 0 && k+1 < min(len(a.items), i+20); k++ {
+		if n := a.items[k].Next; n != nil && !n.Checked {
+			return a.items[k].Track, a.items[k+1].Track, n
+		}
+	}
+	return
+}
+
 // replan recomputes every transition; the caller holds a.mu.
 func (a *App) replan() {
 	a.lib.mu.Lock()
@@ -161,7 +216,8 @@ func (a *App) replan() {
 		}
 	}
 	a.lib.mu.Unlock()
-	a.items = planSet(tracks, a.edits, a.settings.Decks == 4)
+	a.plans++
+	a.items = planSet(tracks, a.edits, a.settings.Decks == 4, a.checks)
 	a.engine.replan(slices.Clone(a.items))
 }
 
@@ -414,6 +470,17 @@ func (a *App) StartSet(index int) error {
 	return nil
 }
 
+// Preview plays only what surrounds each transition, from the given track on.
+func (a *App) Preview(index int) error {
+	if err := a.StartSet(index); err != nil {
+		return err
+	}
+	a.engine.mu.Lock()
+	a.engine.preview = true
+	a.engine.mu.Unlock()
+	return nil
+}
+
 func (a *App) StopSet() {
 	a.engine.mu.Lock()
 	defer a.engine.mu.Unlock()
@@ -609,6 +676,8 @@ type State struct {
 	Volume   float64     `json:"volume"`
 	Auto     bool        `json:"auto"`
 	Paused   bool        `json:"paused"`
+	Preview  bool        `json:"preview"`
+	Planned  int         `json:"planned"` // changes when transitions were recomputed
 	Current  string      `json:"current"`
 	CurDeck  int         `json:"curDeck"`
 	NextDeck int         `json:"nextDeck"`
@@ -633,7 +702,7 @@ func (a *App) State() State {
 		}
 		s.Decks = append(s.Decks, ds)
 	}
-	s.Volume, s.Auto, s.Paused = e.volume, e.auto, e.paused
+	s.Volume, s.Auto, s.Paused, s.Preview = e.volume, e.auto, e.paused, e.preview
 	if e.auto {
 		s.Current, s.CurDeck, s.Next = e.items[e.cur].ID, e.curDeck, e.items[e.cur].Next
 		if e.cur+1 < len(e.items) {
@@ -649,7 +718,7 @@ func (a *App) State() State {
 	s.Progress.Failed = slices.Clone(s.Progress.Failed)
 	a.lib.mu.Unlock()
 	a.mu.Lock()
-	s.Settings, s.Notice = a.settings, a.notice
+	s.Settings, s.Notice, s.Planned = a.settings, a.notice, a.plans
 	a.notice = ""
 	a.mu.Unlock()
 	return s

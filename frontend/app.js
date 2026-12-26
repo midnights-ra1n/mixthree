@@ -300,7 +300,7 @@ function frame(now) {
 // Where the set stands, counting only what is heard of each track.
 let slots = new Map(), setLength = 0, setSummary = '';
 function paintSetTime() {
-  const slot = state.auto && slots.get(state.current);
+  const slot = state.auto && !state.preview && slots.get(state.current);
   if (!slot) return setText($('setInfo'), setSummary);
   let gone = slot.at + (deckEls[state.curDeck].pos ?? 0) - slot.since;
   if (state.mixing >= 0) gone = (slots.get(state.next.to)?.at ?? gone) + state.mixing * state.next.seconds;
@@ -317,6 +317,7 @@ function paintStatus(now) {
     if (state.mixing >= 0) msg = `Transition vers ${byId.get(n.to)?.title ?? ''}, encore ${clock((1 - state.mixing) * n.seconds)}`;
     else if (n) msg = `Prochaine transition dans ${clock((n.aStart - c.pos - (c.playing ? (now - stateAt) / 1000 : 0)) / c.rate)} : ${byId.get(n.to)?.title ?? ''} sur le deck ${LETTERS[state.nextDeck]}`;
     else msg = 'Dernier titre du set';
+    if (state.preview) msg = 'Essai : ' + msg[0].toLowerCase() + msg.slice(1);
   }
   setText($('status'), msg);
   paintSetTime();
@@ -479,7 +480,7 @@ function renderSet() {
     if (!n) return;
     const key = n.from + '>' + n.to, loops = [n.aLoop, n.bLoopTimes > 1].filter(Boolean).length;
     const join = el('button', { className: 'join', onclick: () => { openJoin = openJoin === key ? null : key; renderSet(); $('items').querySelector('[aria-expanded=true]')?.scrollIntoView({ block: 'center' }); } },
-      `${STYLES[n.style]}, ${num(n.seconds)} s`, el('span', { textContent: [loops ? plural(loops, 'boucle') : '', n.layer ? '3 decks' : '', n.edited ? 'modifié' : ''].filter(Boolean).join(', ') }), el('i', { textContent: 'à ' + clock(n.aStart) }));
+      `${STYLES[n.style]}, ${num(n.seconds)} s`, el('span', { textContent: [loops ? plural(loops, 'boucle') : '', n.layer ? '3 decks' : '', n.edited ? 'modifié' : '', n.inTime ? 'calé' : ''].filter(Boolean).join(', ') }), el('i', { textContent: 'à ' + clock(n.aStart) }));
     join.style.setProperty('--ka', keyColor(t.key));
     join.style.setProperty('--kb', keyColor(byId.get(n.to)?.key ?? 0));
     join.setAttribute('aria-expanded', openJoin === key);
@@ -495,7 +496,8 @@ function renderSet() {
   $('items').scrollTop = top;
   setLength = total;
   setSummary = set.length ? `${plural(set.length, 'titre')}, ${total >= 3600 ? Math.floor(total / 3600) + ' h ' + String(Math.floor(total % 3600 / 60)).padStart(2, '0') : Math.round(total / 60) + ' min'}` : '';
-  $('run').disabled = !set.length && !state?.auto;
+  $('run').disabled = !state?.auto && tracks.length < 2;
+  $('preview').disabled = tracks.length < 2;
   renderEditor();
 }
 
@@ -564,7 +566,15 @@ function drawJoin(canvas, n, a, b, tries = 0) {
 // ---- top bar and polling
 
 function settings(patch) { const s = { ...state.settings, ...patch }; state.settings = s; return go('SetSettings', s).then(loadSet); }
-$('run').onclick = () => state.auto ? go('StopSet') : go('StartSet', 0);
+// One click is enough: without a set, make one first.
+async function launch(how) {
+  try {
+    if (!set.length) await build();
+    await call(how, 0);
+  } catch { /* already shown */ }
+}
+$('run').onclick = () => state.auto ? go('StopSet') : launch('StartSet');
+$('preview').onclick = () => launch('Preview');
 $('pause').onclick = () => go('Pause');
 $('now').onclick = () => go('MixNow');
 // macOS only delivers the drop (to Go, with real paths) if the page accepts the drag.
@@ -590,19 +600,20 @@ $('four').onchange = () => settings({ decks: $('four').checked ? 4 : 2 });
 $('online').onchange = () => settings({ onlineLyrics: $('online').checked });
 $('volume').oninput = () => go('Volume', +$('volume').value);
 $('search').oninput = $('compatible').onchange = () => { $('tableBox').scrollTop = 0; renderTable(); };
-$('build').onclick = async () => {
+async function build() {
   const ids = selected.size > 1 ? shown.filter(t => selected.has(t.id)).map(t => t.id) : shown.map(t => t.id);
   $('build').disabled = true;
-  await go('BuildSet', ids, selected.size === 1 ? [...selected][0] : '');
-  $('build').disabled = false;
+  try { await call('BuildSet', ids, selected.size === 1 ? [...selected][0] : ''); } finally { $('build').disabled = false; }
   $('items').scrollTop = 0;
-  loadSet();
-};
+  await loadSet();
+}
+$('build').onclick = () => build().catch(() => {});
 
 let pressed = false; // redrawing a list under a pressed button would lose the click
 addEventListener('pointerdown', () => pressed = true, true);
 for (const type of ['pointerup', 'pointercancel', 'blur']) addEventListener(type, () => setTimeout(() => pressed = false), true);
 
+let planned = -1;
 async function poll() {
   try {
     const s = await api.State(), was = state;
@@ -615,11 +626,13 @@ async function poll() {
       if (s.progress.done === s.progress.total) { waves.clear(); tiles.clear(); }
       renderTable();
       await loadSet();
-    } else if (!was || was.current !== s.current || was.auto !== s.auto) renderSet();
+    } else if (!pressed && planned !== s.planned) { planned = s.planned; await loadSet(); }
+    else if (!was || was.current !== s.current || was.auto !== s.auto) renderSet();
     if (!was || was.progress.done !== s.progress.done || was.progress.total !== s.progress.total) renderProgress(s.progress);
     if (s.notice) { toast(s.notice); loadSet(); }
     setText($('run'), s.auto ? 'Arrêter le set' : 'Lancer le set');
     $('pause').hidden = $('now').hidden = !s.auto;
+    $('preview').hidden = s.auto;
     setText($('pause'), s.paused ? 'Reprendre' : 'Pause');
     $('now').disabled = s.mixing >= 0 || !s.next;
     $('four').checked = s.settings.decks === 4;

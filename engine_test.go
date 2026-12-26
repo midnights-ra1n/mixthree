@@ -33,7 +33,7 @@ func TestSetPlaysThroughInTimeOnFourDecks(t *testing.T) {
 		tr, p := testTrack(c.id, c.bpm, 0.2, c.key, 72)
 		tracks, pcm[c.id] = append(tracks, tr), p
 	}
-	items := planSet(tracks, nil, true)
+	items := planSet(tracks, nil, true, nil)
 	if items[0].Next.Layer == nil {
 		t.Error("compatible tracks should get a third-deck layer")
 	}

@@ -38,7 +38,7 @@ func TestOrderGroupsCompatibleTracks(t *testing.T) {
 func TestPlanAvoidsVoicesAndHonoursEdits(t *testing.T) {
 	a, _ := testTrack("a", 124, 0, 0, 72)
 	b, _ := testTrack("b", 124, 0, 0, 72)
-	tr, ok := planTransition(a, b, nil, 0, nil)
+	tr, ok := planTransition(a, b, nil, 0, nil, nil)
 	if !ok {
 		t.Fatal("no plan")
 	}
@@ -49,11 +49,11 @@ func TestPlanAvoidsVoicesAndHonoursEdits(t *testing.T) {
 		}
 	}
 	want := Plan{Style: styleFilter, Bars: 4, AOut: 40, BIn: 8, ALoop: 2}
-	if tr, _ = planTransition(a, b, nil, 0, &want); tr.Plan != want || !tr.Edited {
+	if tr, _ = planTransition(a, b, nil, 0, &want, nil); tr.Plan != want || !tr.Edited {
 		t.Errorf("edit ignored: %+v", tr.Plan)
 	}
 	bad := Plan{Style: styleBlend, Bars: 16, AOut: 9999}
-	if tr, _ = planTransition(a, b, nil, 0, &bad); tr.Edited {
+	if tr, _ = planTransition(a, b, nil, 0, &bad, nil); tr.Edited {
 		t.Error("out-of-range edit accepted")
 	}
 }
@@ -84,7 +84,7 @@ func TestShortOutroIsLooped(t *testing.T) {
 			a.Bars[i].Vocal = 0
 		}
 	}
-	if tr, ok := planTransition(a, b, nil, 0, nil); !ok || tr.ALoop == 0 || tr.AOut < 64 {
+	if tr, ok := planTransition(a, b, nil, 0, nil, nil); !ok || tr.ALoop == 0 || tr.AOut < 64 {
 		t.Errorf("expected a loop on the outro: %+v", tr.Plan)
 	}
 }
@@ -99,7 +99,7 @@ func TestRealLibrary(t *testing.T) {
 	if err := json.Unmarshal(b, &st); err != nil {
 		t.Fatal(err)
 	}
-	for _, it := range planSet(orderTracks(st.Tracks, false), nil, true) {
+	for _, it := range planSet(orderTracks(st.Tracks, false), nil, true, nil) {
 		if n := it.Next; n != nil {
 			t.Logf("%-32.32s %5.1f %s out %4.0f/%4.0f in %3.0f %+v layer %v", it.Track.Title, it.Track.BPM, map[bool]string{true: "min", false: "maj"}[it.Track.Key >= 12], n.AStart, it.Track.Duration, n.BStart, n.Plan, n.Layer != nil)
 		}

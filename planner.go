@@ -53,6 +53,9 @@ type Transition struct {
 	Layer      *Layer   `json:"layer,omitempty"`
 	Why        []string `json:"why"`
 	Edited     bool     `json:"edited"`
+	InTime     bool     `json:"inTime"`  // measured on the real sound, and corrected if needed
+	Checked    bool     `json:"checked"` // nothing left to measure
+	Nudge      float64  `json:"nudge"`   // seconds BStart was moved by that comparison
 }
 
 func camelot(key int) (num int, minor bool) {
@@ -264,6 +267,7 @@ func (p Plan) score(a, b grid) float64 {
 		after = p.BIn
 	}
 	s += 0.9 * math.Max(0, mean(b.bars, after, after+4, energy)-bMean) // land on the drop
+	s -= 0.8 * math.Max(0, 0.5-mean(b.bars, after, after+8, energy))   // no hole once the first track is gone
 	if p.ALoop > 0 {
 		l := p.AOut + p.APlay
 		s -= 0.6*mean(a.bars, l, l+p.ALoop, vocal) + tedium(p.Bars-p.APlay, p.ALoop)
@@ -278,57 +282,31 @@ func (p Plan) score(a, b grid) float64 {
 }
 
 // planTransition picks where and how to go from a to b. a has been audible since second `since`.
-func planTransition(a, b, next *Track, since float64, edit *Plan) (tr Transition, ok bool) {
+func planTransition(a, b, next *Track, since float64, edit *Plan, checks map[string]Check) (tr Transition, ok bool) {
 	rate, mult := tempoMatch(a, b)
 	synced := math.Abs(rate-1) <= maxStretch
 	ga, gb := newGrid(a, 1), newGrid(b, mult)
 	dist := keyDistance(a.Key, b.Key)
 	style, lengths := styleBlend, []int{8, 16, 32}
+	cut := []int{2, 4}
 	switch {
 	case !synced:
-		style, lengths = styleCut, []int{2, 4}
+		style, lengths = styleCut, cut
 	case dist > 1:
 		style, lengths = styleFilter, []int{4, 8}
 	}
-	first := int(math.Ceil((since-a.Offset)/ga.dur)) + minPlay
+	first := int(math.Ceil((since-a.Offset)/ga.dur-0.01)) + minPlay
 
 	var best Plan
 	if edit != nil && edit.valid(ga, gb) && (synced || edit.Style == styleCut) {
 		best, tr.Edited = *edit, true
-	} else {
-		top := math.Inf(-1)
-		for _, from := range []int{max(first, len(ga.bars)/2), first, 0} { // relax for short tracks
-			for _, n := range lengths {
-				aLoops := [][2]int{{0, 0}, {4, 0}, {2, 0}, {4, n / 2}}
-				bIns, bLoops := gb.phrases(0, max(1, len(gb.bars)*2/5), gb.step/2), []int{0, 4}
-				if style == styleCut {
-					aLoops, bLoops = [][2]int{{1, 0}, {2, 0}}, []int{0}
-				}
-				for _, out := range ga.phrases(from, len(ga.bars), 4) {
-					for _, al := range aLoops {
-						for _, in := range bIns {
-							for _, bl := range bLoops {
-								p := Plan{style, n, out, in, al[0], al[1], bl}
-								if al[0] > 0 && al[0] >= n-al[1] && style != styleCut || bl >= n { // would not repeat
-									continue
-								}
-								if !p.valid(ga, gb) {
-									continue
-								}
-								if s := p.score(ga, gb); s > top {
-									top, best = s, p
-								}
-							}
-						}
-					}
-				}
-			}
-			if !math.IsInf(top, -1) {
-				break
-			}
-		}
-		if math.IsInf(top, -1) {
-			return tr, false
+	} else if best, ok = choosePlan(ga, gb, style, lengths, first); !ok {
+		return tr, false
+	}
+	heard, checked := checks[checkKey(a, b, best)]
+	if checked && heard.Loose && !tr.Edited {
+		if safe, ok := choosePlan(ga, gb, styleCut, cut, first); ok {
+			best = safe
 		}
 	}
 
@@ -343,11 +321,70 @@ func planTransition(a, b, next *Track, since float64, edit *Plan) (tr Transition
 	} else if best.BLoop > 0 {
 		tr.BLoopLen, tr.BLoopTimes = float64(best.BLoop)*gb.dur, best.Bars/best.BLoop
 	}
+	tr.Checked = checked || best.Style == styleCut
+	tr.InTime = checked && heard.Heard && !heard.Loose && best.Style != styleCut
+	if tr.InTime && math.Abs(heard.Late) >= audible {
+		tr.Nudge = heard.Late * tr.Rate
+		tr.BStart += tr.Nudge
+	}
 	if next != nil && best.Style == styleBlend && best.Bars >= 8 {
 		tr.Layer = planLayer(a, b, next)
 	}
 	tr.Why = explain(tr, a, b, ga, gb, dist, mult)
+	if checked {
+		tr.Why = append(tr.Why, verdict(heard, tr))
+	}
 	return tr, true
+}
+
+func verdict(c Check, tr Transition) string {
+	switch {
+	case c.Loose && tr.Style == styleCut:
+		return "À l'écoute, les temps glissaient : les titres s'enchaînent sans se superposer"
+	case c.Loose:
+		return "À l'écoute, les temps glissent : raccourcis ce passage ou choisis Enchaîné"
+	case !c.Heard:
+		return "Percussions trop discrètes pour contrôler le calage sur le son : il suit la grille des temps"
+	case math.Abs(c.Late) < audible:
+		return "Calage contrôlé sur le son : les temps tombent ensemble"
+	}
+	return fmt.Sprintf("Calage contrôlé sur le son et corrigé de %.0f ms", math.Abs(c.Late)*1000)
+}
+
+// choosePlan tries every sensible exit, entry, length and loop, and keeps the best score.
+func choosePlan(ga, gb grid, style string, lengths []int, first int) (best Plan, ok bool) {
+	top := math.Inf(-1)
+	for _, from := range []int{max(first, len(ga.bars)/2), first, 0} { // relax for short tracks
+		for _, n := range lengths {
+			aLoops := [][2]int{{0, 0}, {4, 0}, {2, 0}, {4, n / 2}}
+			bIns, bLoops := gb.phrases(0, max(1, len(gb.bars)*2/5), gb.step/2), []int{0, 4}
+			if style == styleCut {
+				aLoops, bLoops = [][2]int{{1, 0}, {2, 0}}, []int{0}
+			}
+			for _, out := range ga.phrases(from, len(ga.bars), 4) {
+				for _, al := range aLoops {
+					for _, in := range bIns {
+						for _, bl := range bLoops {
+							p := Plan{style, n, out, in, al[0], al[1], bl}
+							if al[0] > 0 && al[0] >= n-al[1] && style != styleCut || bl >= n { // would not repeat
+								continue
+							}
+							if !p.valid(ga, gb) {
+								continue
+							}
+							if s := p.score(ga, gb); s > top {
+								top, best = s, p
+							}
+						}
+					}
+				}
+			}
+		}
+		if !math.IsInf(top, -1) {
+			break
+		}
+	}
+	return best, !math.IsInf(top, -1)
 }
 
 func planLayer(a, b, c *Track) *Layer {
@@ -429,7 +466,7 @@ type SetItem struct {
 }
 
 // planSet chains the transitions: each one starts after the previous one has had time to breathe.
-func planSet(tracks []*Track, edits map[string]Plan, layers bool) []SetItem {
+func planSet(tracks []*Track, edits map[string]Plan, layers bool, checks map[string]Check) []SetItem {
 	items, since := make([]SetItem, len(tracks)), 0.0
 	for i, t := range tracks {
 		items[i] = SetItem{Track: t, ID: t.ID}
@@ -444,11 +481,11 @@ func planSet(tracks []*Track, edits map[string]Plan, layers bool) []SetItem {
 		if layers && i+2 < len(tracks) {
 			after = tracks[i+2]
 		}
-		tr, ok := planTransition(t, tracks[i+1], after, since, edit)
+		tr, ok := planTransition(t, tracks[i+1], after, since, edit, checks)
 		since = 0
 		if ok {
 			items[i].Next = &tr
-			since = tr.BStart
+			since = tr.BStart - tr.Nudge // a correction must not shift the rest of the plan
 			if tr.Style != styleCut && tr.BLoopLen == 0 {
 				since += tr.Seconds * tr.Rate
 			}

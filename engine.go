@@ -29,6 +29,8 @@ type Engine struct {
 	length  float64
 	bRolled bool
 	pending []SetItem // set edited during a transition
+	preview bool      // only play the surroundings of each transition
+	heard   float64   // frames played since the last transition
 }
 
 func newEngine() *Engine {
@@ -84,6 +86,8 @@ func limit(x float64) float64 {
 
 func smooth(x float64) float64 { x = clamp01(x); return x * x * (3 - 2*x) }
 
+const previewTail = 8 * sampleRate // what a preview plays after a transition
+
 func (e *Engine) deckFor(ahead int) int { return (e.curDeck + ahead) % e.n }
 
 // ready returns the deck holding the item `ahead` places after the current one.
@@ -107,10 +111,23 @@ func (e *Engine) conduct() {
 	if !e.started {
 		a.release()
 		a.rate, a.playing, e.started = 1, true, true
+		e.heard = previewTail // nothing to hear before the first transition
 	}
 	if e.tr != nil {
 		e.perform(a)
 		return
+	}
+	e.heard += hop
+	if e.preview && e.heard >= previewTail {
+		if e.cur+1 >= len(e.items) {
+			e.stop()
+			a.playing = false
+			return
+		}
+		if tr := e.items[e.cur].Next; tr != nil && a.pos < (tr.AStart-9)*sampleRate {
+			a.seek(tr.AStart - 8)
+			a.rate = 1
+		}
 	}
 	if a.rate != 1 { // drift back to the track's own tempo, over about 10 s
 		if step := 0.0002; math.Abs(a.rate-1) <= step {
@@ -223,7 +240,7 @@ func (e *Engine) handOver(b *Deck, tr *Transition) {
 		}
 		b.playing = true
 	}
-	e.tr, e.layer = nil, nil
+	e.tr, e.layer, e.heard = nil, nil, 0
 	e.curDeck = e.deckFor(1)
 	e.cur++
 	e.adopt()
@@ -265,7 +282,7 @@ func (e *Engine) start(items []SetItem, index, decks int) {
 		d.playing, d.looping = false, false
 	}
 	e.items, e.cur, e.curDeck, e.n = items, index, 0, decks
-	e.auto, e.paused = true, false
+	e.auto, e.paused, e.preview = true, false, false
 	if d := e.ready(0); d != nil {
 		d.seek(d.track.Offset)
 	}

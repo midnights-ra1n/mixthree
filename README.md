@@ -5,6 +5,7 @@ App macOS en Go qui analyse une bibliothèque musicale, trie les titres pour les
 - **Analyse** : tempo, premier temps, tonalité, énergie, passages chantés (classificateur audio de macOS, sur la machine). Des paroles synchronisées (`.lrc` à côté du fichier, tags, ou lrclib.net si l'option est cochée) affinent le repérage des voix.
 - **Tri** : tempo, roue Camelot, énergie.
 - **Transitions** : points de sortie et d'entrée, durée, boucles, échange des basses, boucle d'un troisième deck quand trois titres s'accordent. Tout se modifie à la main.
+- **Contrôle** : pendant le set, chaque transition à venir est jouée en silence. Un décalage est corrigé, et deux titres dont les temps glissent s'enchaînent sans se superposer. « Écouter les transitions » ne joue que les passages.
 
 ## Compiler
 
@@ -26,6 +27,7 @@ La bibliothèque est enregistrée dans `~/Library/Application Support/Mixthree`.
 | --- | --- |
 | `analyze.go`, `vocals_darwin.*` | mesure d'un titre |
 | `planner.go` | ordre et choix des transitions |
+| `check.go` | contrôle du calage sur le son réel |
 | `deck.go`, `engine.go` | lecture, time-stretch, boucles, égaliseur, mixage automatique |
 | `library.go` | import, tags, paroles, sauvegarde |
 | `app.go`, `frontend/` | interface |
