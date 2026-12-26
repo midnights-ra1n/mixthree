@@ -32,7 +32,7 @@ func main() {
 		BackgroundColour: options.NewRGB(214, 217, 217),
 		AssetServer:      &assetserver.Options{Assets: ui, Handler: http.HandlerFunc(app.serve)},
 		DragAndDrop:      &options.DragAndDrop{EnableFileDrop: true},
-		Mac:              &mac.Options{TitleBar: mac.TitleBarHiddenInset(), Appearance: mac.NSAppearanceNameAqua},
+		Mac:              &mac.Options{TitleBar: mac.TitleBarHiddenInset()},
 		OnStartup:        app.startup,
 		OnShutdown:       app.shutdown,
 		Bind:             []any{app},

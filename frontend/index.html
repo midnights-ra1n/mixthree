@@ -14,6 +14,9 @@
   <p id="status" role="status"></p>
   <label class="check" title="Pendant l’analyse, envoie l’artiste, le titre et la durée à lrclib.net pour mieux situer les voix"><input type="checkbox" id="online"> Paroles en ligne</label>
   <label class="check"><input type="checkbox" id="four"> 4 decks</label>
+  <label class="check">Thème
+    <select id="theme"><option value="">Auto</option><option value="light">Clair</option><option value="dark">Sombre</option></select>
+  </label>
   <label class="volume">Volume <input type="range" id="volume" min="0" max="1" step="0.01"></label>
 </header>
 
@@ -25,7 +28,8 @@
       <h2>Bibliothèque</h2>
       <input type="search" id="search" placeholder="Titre, artiste, genre, 8A, 120-128" aria-label="Chercher dans la bibliothèque">
       <label class="check"><input type="checkbox" id="compatible"> Compatibles avec la sélection</label>
-      <button id="import">Importer un dossier</button>
+      <button id="files">Ajouter des morceaux</button>
+      <button id="import">Ajouter un dossier</button>
     </div>
     <div id="progress" hidden><div></div><span></span></div>
     <div class="scroll" id="tableBox">
@@ -48,6 +52,7 @@
     <div id="editor" hidden></div>
   </section>
 </main>
+<div id="drop" hidden><strong>Lâche pour ajouter</strong>Morceaux ou dossiers, autant que tu veux</div>
 <div id="toast" role="alert" hidden></div>
 <script src="app.js"></script>
 </body>

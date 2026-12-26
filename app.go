@@ -41,7 +41,7 @@ func (a *App) startup(ctx context.Context) {
 		os.Exit(1) // without touching a library we could not read
 	}
 	a.lib.add(os.Args[1:]) // Mixthree folder... imports from a terminal
-	runtime.OnFileDrop(ctx, func(_, _ int, paths []string) { a.lib.add(paths) })
+	runtime.OnFileDrop(ctx, func(_, _ int, paths []string) { a.importPaths(paths) })
 	go a.feedDecks()
 	go a.autosave()
 }
@@ -214,10 +214,34 @@ func (a *App) ImportFolder() error {
 	if err != nil || dir == "" {
 		return err
 	}
-	if a.lib.add([]string{dir}) == 0 {
-		a.tell("Rien de nouveau dans ce dossier")
-	}
+	a.importPaths([]string{dir})
 	return nil
+}
+
+func (a *App) ImportFiles() error {
+	var patterns []string
+	for ext := range audioExts {
+		patterns = append(patterns, "*"+ext)
+	}
+	files, err := runtime.OpenMultipleFilesDialog(a.ctx, runtime.OpenDialogOptions{
+		Title:   "Choisir des morceaux",
+		Filters: []runtime.FileFilter{{DisplayName: "Fichiers audio", Pattern: strings.Join(patterns, ";")}},
+	})
+	if err != nil || len(files) == 0 {
+		return err
+	}
+	a.importPaths(files)
+	return nil
+}
+
+func (a *App) importPaths(paths []string) {
+	if n := a.lib.add(paths); n == 0 {
+		a.tell("Rien à ajouter : ces morceaux sont déjà là, ou leur format n'est pas pris en charge")
+	} else if n == 1 {
+		a.tell("1 morceau ajouté, analyse en cours")
+	} else {
+		a.tell(fmt.Sprintf("%d morceaux ajoutés, analyse en cours", n))
+	}
 }
 
 // Remove forgets tracks; the audio files are left alone.
@@ -404,6 +428,9 @@ func (a *App) MixNow() { a.engine.mixNow() }
 func (a *App) SetSettings(s Settings) {
 	if s.Decks != 2 {
 		s.Decks = 4
+	}
+	if s.Theme != "light" && s.Theme != "dark" {
+		s.Theme = ""
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()

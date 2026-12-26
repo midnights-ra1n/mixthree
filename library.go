@@ -51,8 +51,9 @@ type savedState struct {
 }
 
 type Settings struct {
-	Decks        int  `json:"decks"`
-	OnlineLyrics bool `json:"onlineLyrics"`
+	Decks        int    `json:"decks"`
+	OnlineLyrics bool   `json:"onlineLyrics"`
+	Theme        string `json:"theme"` // "light", "dark", or empty to follow macOS
 }
 
 type Progress struct {

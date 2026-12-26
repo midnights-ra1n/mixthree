@@ -1,8 +1,9 @@
 const $ = id => document.getElementById(id);
 const api = window.go.main.App;
-const LETTERS = 'ABCD', WAVE_RATE = 150, HEAD = 0.34, VIEW = 26; // seconds shown in a lane
+const LETTERS = 'ABCD', WAVE_RATE = 150, HEAD = 0.34;
 const STYLES = { blend: 'Fondu', filter: 'Filtré', cut: 'Enchaîné' };
 
+let view = Math.min(60, Math.max(4, +localStorage.view || 16)); // seconds shown in a lane
 let tracks = [], byId = new Map(), set = [], state = null, stateAt = 0;
 let sort = { col: 'artist', dir: 1 }, selected = new Set(), anchor = null, openJoin = null;
 let version = -1, failedSeen = 0, shown = [];
@@ -76,33 +77,69 @@ function fit(canvas) {
   g.clearRect(0, 0, w, h);
   return [g, canvas.clientWidth, canvas.clientHeight];
 }
-// Draws a track so that second `from` sits at x0; level in the key colour, highs in white.
-function drawWave(g, t, x0, x1, y, h, from, secPerPx, alpha = 1) {
+// Bass, mids and highs, drawn from back to front.
+const BANDS = [['#1f5bff', 1], ['#ff9f1c', 0.8], ['#fff6e0', 0.55]], VOICE = '#ff5fa8', TILE = 512;
+const tiles = new Map(); // drawn once, then only moved: that is what keeps the scrolling smooth
+function tile(t, density, h, n) { // density: device pixels per second of music
   const data = wave(t.id);
-  if (!data) return;
-  const mid = y + h / 2, scale = h / 2 / 255 * Math.min(1.5, 1.2 * Math.sqrt(t.gain / 0.6)), n = data.length / 3;
-  const colors = [keyColor(t.key), 'rgb(0 0 0 / 0.35)', '#fff'], paths = [new Path2D(), new Path2D(), new Path2D()];
-  for (let x = Math.floor(x0); x < x1; x++) {
-    const a = Math.floor((from + (x - x0) * secPerPx) * WAVE_RATE);
-    const b = Math.max(a + 1, Math.floor((from + (x + 1 - x0) * secPerPx) * WAVE_RATE));
-    if (b <= 0 || a >= n) continue;
-    const m = [0, 0, 0];
-    for (let i = Math.max(0, a); i < Math.min(n, b); i++) for (let k = 0; k < 3; k++) m[k] = Math.max(m[k], data[i * 3 + k]);
-    const v = [Math.max(m[0], m[1]), Math.min(m[1], m[0]) * 0.5, m[2] * 0.4];
-    for (let k = 0; k < 3; k++) { const s = Math.min(h / 2, v[k] * scale); paths[k].rect(x, mid - s, 1, s * 2); }
+  if (!data) return null;
+  const id = `${t.id} ${density.toFixed(3)} ${h} ${n}`;
+  let c = tiles.get(id);
+  if (c) { tiles.delete(id); tiles.set(id, c); return c; }
+  c = el('canvas', { width: TILE + 1, height: h }); // one more column, so neighbours overlap
+  const g = c.getContext('2d'), cols = data.length / 3, per = WAVE_RATE / density, scale = Math.min(1.6, 1.25 * Math.sqrt(t.gain / 0.6)) * h / 2 / 255;
+  BANDS.forEach(([color, size], k) => {
+    g.fillStyle = color;
+    for (let x = 0; x <= TILE; x++) {
+      const p = (n * TILE + x) * per;
+      if (p >= cols) break;
+      let v = 0;
+      if (per >= 1) for (let i = Math.floor(p); i < Math.min(cols, p + per); i++) v = Math.max(v, data[i * 3 + k]);
+      else { const i = Math.floor(p), f = p - i; v = data[i * 3 + k] * (1 - f) + (data[(i + 1) * 3 + k] ?? 0) * f; }
+      const s = Math.min(h / 2, v * scale * size);
+      if (s >= 0.5) g.fillRect(x, h / 2 - s, 1, s * 2);
+    }
+  });
+  tiles.set(id, c);
+  if (tiles.size > 220) tiles.delete(tiles.keys().next().value);
+  return c;
+}
+// Draws a track so that second `from` sits at x0. sec is the scale at normal speed, secPerPx the real one.
+function drawWave(g, t, x0, x1, y, h, from, secPerPx, sec) {
+  if (x1 <= x0) return;
+  const density = devicePixelRatio / sec, span = TILE / density, H = Math.round(h * devicePixelRatio);
+  g.save();
+  g.beginPath(); g.rect(x0, y, x1 - x0, h); g.clip();
+  for (let n = Math.max(0, Math.floor(from / span)); n * span < from + (x1 - x0) * secPerPx && n * span < t.duration; n++) {
+    const c = tile(t, density, H, n);
+    if (c) g.drawImage(c, x0 + (n * span - from) / secPerPx, y, (span + 1 / density) / secPerPx, h);
   }
-  g.globalAlpha = alpha;
-  paths.forEach((p, k) => { g.fillStyle = colors[k]; g.fill(p); });
+  g.restore();
+}
+function drawVoice(g, t, x0, x1, y, h, from, secPerPx) {
+  const bars = detail(t.id)?.bars;
+  if (!bars) return;
+  const len = 240 / t.bpm;
+  g.fillStyle = VOICE;
+  for (let i = Math.max(0, Math.floor((from - t.offset) / len)); i < bars.length; i++) {
+    const a = x0 + (t.offset + i * len - from) / secPerPx, b = a + len / secPerPx;
+    if (a > x1) break;
+    if (bars[i].v < 0.25 || b < x0) continue;
+    g.globalAlpha = Math.min(1, 0.25 + bars[i].v);
+    g.fillRect(Math.max(x0, a), y, Math.min(x1, b) - Math.max(x0, a), h);
+  }
   g.globalAlpha = 1;
 }
-function drawBars(g, t, x0, x1, y, h, from, secPerPx) {
-  const bar = 240 / t.bpm;
-  for (let i = Math.max(0, Math.ceil((from - t.offset) / bar)); ; i++) {
-    const s = t.offset + i * bar, x = x0 + (s - from) / secPerPx;
+function drawGrid(g, t, x0, x1, h, from, secPerPx) {
+  const beat = 60 / t.bpm, showBeats = beat / secPerPx > 7;
+  for (let i = Math.max(0, Math.ceil((from - t.offset) / beat)); ; i++) {
+    const s = t.offset + i * beat, x = x0 + (s - from) / secPerPx;
     if (x > x1 || s > t.duration) break;
-    const phrase = (i - t.phrase + 800) % 8 === 0;
-    g.fillStyle = phrase ? '#fff' : '#889192';
-    g.fillRect(x, y, 1, phrase ? 11 : 5);
+    const bar = i % 4 === 0, phrase = bar && (i / 4 - t.phrase + 800) % 8 === 0;
+    if (!bar && !showBeats) continue;
+    g.fillStyle = phrase ? 'rgb(255 255 255 / .8)' : bar ? 'rgb(255 255 255 / .38)' : 'rgb(255 255 255 / .14)';
+    g.fillRect(x, 0, 1, h);
+    if (phrase) { g.beginPath(); g.moveTo(x - 4, 0); g.lineTo(x + 5, 0); g.lineTo(x + 0.5, 6); g.fill(); }
   }
 }
 
@@ -128,15 +165,48 @@ const deckEls = [...LETTERS].map((letter, i) => {
     el('div', { className: 'ctl' }, el('div', { className: 'btns' }, d.play, d.sync, ...d.loops),
       el('div', { className: 'knobs' }, ...d.knobs.flatMap(k => [el('span', { textContent: k.label }), k.input]))));
   d.root.setAttribute('aria-label', 'Deck ' + letter);
-  d.canvas.onclick = e => {
-    const s = state?.decks[i];
-    if (!s?.id) return;
-    const t = byId.get(s.id), box = d.canvas.getBoundingClientRect(), y = e.clientY - box.top, x = (e.clientX - box.left) / box.width;
-    go('Seek', i, y > box.height - 14 ? x * t.duration : Math.max(0, s.pos + (x - HEAD) * VIEW * s.rate));
+  d.canvas.title = 'Glisser pour avancer ou reculer, molette pour zoomer. Bleu : basses, ambre : médiums, blanc : aigus, rose : voix.';
+  d.canvas.onpointerdown = e => {
+    const t = byId.get(state?.decks[i].id);
+    if (!t || e.button) return;
+    d.canvas.setPointerCapture(e.pointerId);
+    const box = d.canvas.getBoundingClientRect(), whole = e.clientY - box.top > box.height - OVERVIEW, start = d.pos;
+    const place = x => { d.scrub = Math.max(0, Math.min(t.duration, whole ? (x - box.left) / box.width * t.duration : start - (x - e.clientX) * view / box.width * state.decks[i].rate)); };
+    if (whole) place(e.clientX);
+    d.canvas.onpointermove = m => place(m.clientX);
+    d.canvas.onpointerup = d.canvas.onpointercancel = async u => {
+      d.canvas.onpointermove = d.canvas.onpointerup = d.canvas.onpointercancel = null;
+      if (d.scrub != null && u.type === 'pointerup') { await go('Seek', i, d.scrub); d.pos = d.scrub; d.hold = performance.now() + 150; }
+      d.scrub = null;
+    };
   };
+  d.canvas.addEventListener('wheel', e => {
+    e.preventDefault();
+    view = Math.min(60, Math.max(4, view * Math.exp(e.deltaY * 0.004)));
+    localStorage.view = view;
+  }, { passive: false });
   $('decks').append(d.root);
   return d;
 });
+
+const OVERVIEW = 20;
+// The engine reports its position in small jumps: follow it at a steady pace, and jump only on a real one.
+function follow(d, s, now) {
+  const dt = Math.min(0.1, (now - (d.at ?? now)) / 1000);
+  d.at = now;
+  if (d.scrub != null) return d.scrub;
+  if (now < d.hold) return d.pos;
+  let target = s.pos + (s.playing ? (now - stateAt) / 1000 * s.rate : 0);
+  if (!s.playing || d.shown !== s.id || d.pos == null) { d.shown = s.id; return d.pos = target; }
+  const wrap = s.looping && s.loopLen > 0;
+  if (wrap && target >= s.loopIn + s.loopLen) target -= s.loopLen;
+  d.pos += dt * s.rate;
+  if (wrap && d.pos >= s.loopIn + s.loopLen) d.pos -= s.loopLen;
+  let gap = target - d.pos;
+  if (wrap && Math.abs(gap) > s.loopLen / 2) gap -= Math.sign(gap) * s.loopLen;
+  d.pos = Math.abs(gap) > 0.25 ? target : d.pos + gap * 0.04;
+  return d.pos;
+}
 
 function paintDeck(i, now) {
   const d = deckEls[i], s = state.decks[i], t = byId.get(s.id);
@@ -157,58 +227,58 @@ function paintDeck(i, now) {
   d.loops.forEach((b, k) => b.setAttribute('aria-pressed', !!t && s.looping && Math.abs(s.loopLen - [1, 4, 8, 16][k] * 60 / t.bpm) < 0.001));
   for (const k of d.knobs) if (document.activeElement !== k.input || !k.input.matches(':active')) k.input.value = s[k.k];
 
-  const [g, w, h] = fit(d.canvas), wh = h - 14, sec = VIEW / w, x0 = w * HEAD;
-  d.lyric.textContent = '';
-  if (!t) return;
-  let pos = s.pos;
-  if (s.playing) {
-    pos += (now - stateAt) / 1000 * s.rate;
-    if (s.looping && pos > s.loopIn + s.loopLen) pos -= s.loopLen;
-  }
-  const next = state.next, rate = s.playing ? s.rate : (i === state.nextDeck && next ? next.rate : 1);
+  const [g, w, h] = fit(d.canvas), wh = h - OVERVIEW, sec = view / w, x0 = Math.round(w * HEAD);
+  if (!t) { d.lyric.textContent = ''; return; }
+  const pos = follow(d, s, now), next = state.next;
+  const rate = s.playing ? s.rate : (i === state.nextDeck && next ? next.rate : 1), px = sec * rate;
   let head = pos, start = 0;
-  const upcoming = i === state.nextDeck && next && state.mixing < 0;
+  const upcoming = i === state.nextDeck && next && state.mixing < 0 && d.scrub == null;
   if (upcoming) { // place the next track where it will come in
     const c = state.decks[state.curDeck];
-    const cp = c.pos + (c.playing ? (now - stateAt) / 1000 * c.rate : 0);
-    const wait = (next.aStart - cp) / c.rate + (next.style === 'cut' ? next.seconds : 0);
+    const wait = (next.aStart - (deckEls[state.curDeck].pos ?? c.pos)) / c.rate + (next.style === 'cut' ? next.seconds : 0);
     head = next.bStart - wait * rate;
     start = Math.max(0, x0 + wait / sec);
   }
-  const px = sec * rate, from = head - x0 * px, begin = Math.max(start, 0);
-  if (s.looping || upcoming && next.bLoopTimes > 1) {
-    const li = s.looping ? s.loopIn : next.bStart, ll = s.looping ? s.loopLen : next.bLoopLen;
-    g.fillStyle = '#3a4546';
-    g.fillRect(x0 + (li - head) / px, 0, ll / px, wh);
+  const X = p => x0 + (p - head) / px, from = p => head + (p - x0) * px;
+  const zone = (a, len, color) => { g.fillStyle = color; g.fillRect(X(a), 0, len / px, wh); };
+  if (s.looping) zone(s.loopIn, s.loopLen, '#17483a');
+  else if (upcoming && next.bLoopTimes > 1) zone(next.bStart, next.bLoopLen, '#17483a');
+  if (i === state.curDeck && state.auto && next && state.mixing < 0) { // where this deck leaves
+    zone(next.aStart, next.seconds * rate, '#2c2c2c');
+    if (next.aLoopLen) zone(next.aLoopStart, next.aLoopLen, '#17483a');
+    g.fillStyle = '#fff';
+    g.fillRect(X(next.aStart), 0, 2, wh);
   }
-  if (i === state.curDeck && state.auto && next) { // where this deck leaves
-    const a = x0 + (next.aStart - head) / px, len = next.seconds / sec;
-    if (state.mixing < 0) {
-      g.fillStyle = '#263031';
-      g.fillRect(a, 0, len, wh);
-      if (next.aLoopLen) { g.fillStyle = '#3a4546'; g.fillRect(x0 + (next.aLoopStart - head) / px, 0, next.aLoopLen / px, wh); }
-      g.fillStyle = '#fff';
-      g.fillRect(a, 0, 2, wh);
-    }
+  if (start < w) {
+    drawGrid(g, t, start, w, wh, from(start), px);
+    drawWave(g, t, start, w, 5, wh - 10, from(start), px, sec);
+    drawVoice(g, t, start, w, wh - 3, 3, from(start), px);
   }
-  drawWave(g, t, begin, w, 8, wh - 10, from + begin * px, px, s.playing || !state.auto ? 1 : 0.6);
-  drawBars(g, t, begin, w, 0, wh, from + begin * px, px);
-  g.fillStyle = '#fff';
+  g.fillStyle = 'rgb(0 0 0 / .45)'; // already played
+  g.fillRect(0, 0, x0, wh);
+  g.fillStyle = '#ff2d2d';
   g.fillRect(x0 - 1, 0, 2, wh);
+
   // whole track, for finding one's way and jumping
-  g.fillStyle = '#4a5556';
-  g.fillRect(0, h - 9, w, 5);
-  g.fillStyle = keyColor(t.key);
-  g.fillRect(0, h - 9, w * Math.min(1, pos / t.duration), 5);
+  const oy = h - OVERVIEW + 2, oh = OVERVIEW - 5, whole = t.duration / w, at = pos / whole;
+  drawWave(g, t, 0, w, oy, oh, 0, whole, whole);
+  drawVoice(g, t, 0, w, h - 2, 2, 0, whole);
+  g.fillStyle = 'rgb(0 0 0 / .6)';
+  g.fillRect(0, oy, at, oh);
+  g.fillStyle = '#ff2d2d';
+  g.fillRect(at - 1, oy - 1, 2, oh + 3);
+  let words = '';
   if (s.playing) {
     const lines = detail(t.id)?.lyrics, line = lines?.findLast(l => l.t <= pos);
-    if (line && pos - line.t < 8) d.lyric.textContent = line.text;
+    if (line && pos - line.t < 8) words = line.text;
   }
+  if (d.lyric.textContent !== words) d.lyric.textContent = words;
 }
 
 function frame(now) {
   if (state) {
-    for (let i = 0; i < 4; i++) paintDeck(i, now);
+    // the deck on air first: the next one is placed relative to it
+    for (let k = 0; k < 4; k++) paintDeck((state.curDeck + k) % 4, now);
     paintStatus(now);
   }
   requestAnimationFrame(frame);
@@ -287,7 +357,7 @@ function renderEmpty() {
   if (state?.progress.total > state?.progress.done) { box.replaceChildren(el('strong', { textContent: 'Analyse en cours' }), 'Les titres arrivent ici au fur et à mesure.'); return; }
   box.replaceChildren(el('strong', { textContent: 'Dépose ta musique ici' }),
     'Glisse des dossiers ou des fichiers dans la fenêtre. Mixthree mesure le tempo, la clé, l’énergie et repère les voix. Tes fichiers ne sont jamais modifiés.',
-    el('button', { className: 'main', textContent: 'Importer un dossier', onclick: () => go('ImportFolder') }));
+    el('div', {}, el('button', { className: 'main', textContent: 'Ajouter des morceaux', onclick: () => go('ImportFiles') }), ' ', el('button', { textContent: 'Ajouter un dossier', onclick: () => go('ImportFolder') })));
 }
 
 function pick(id, e) {
@@ -430,12 +500,12 @@ function renderEditor() {
 // The overlap, unrolled as it will be heard: loops are repeated on screen too.
 function drawJoin(canvas, n, a, b, tries = 0) {
   if (!canvas.isConnected) return;
-  if ((!wave(a.id) || !wave(b.id)) && tries < 40) setTimeout(() => drawJoin(canvas, n, a, b, tries + 1), 100);
+  if ((!wave(a.id) || !wave(b.id) || !detail(a.id) || !detail(b.id)) && tries < 40) setTimeout(() => drawJoin(canvas, n, a, b, tries + 1), 100);
   const [g, w, h] = fit(canvas), before = n.seconds * 0.35 + 4, sec = (n.seconds + 2 * before) / w, half = h / 2;
   const x0 = before / sec, x1 = x0 + n.seconds / sec;
-  g.fillStyle = '#263031';
+  g.fillStyle = '#2c2c2c';
   g.fillRect(x0, 0, x1 - x0, h);
-  const play = (t, y, from, x, to, rate) => { drawWave(g, t, x, to, y + 4, half - 8, from, sec * rate); };
+  const play = (t, y, from, x, to, rate) => { drawWave(g, t, x, to, y + 4, half - 9, from, sec * rate, sec); drawVoice(g, t, x, to, y + half - 4, 3, from, sec * rate); };
   const edges = [];
   if (n.aLoopLen) {
     const l = x0 + (n.aLoopStart - n.aStart) / sec;
@@ -459,6 +529,24 @@ function settings(patch) { const s = { ...state.settings, ...patch }; state.sett
 $('run').onclick = () => state.auto ? go('StopSet') : go('StartSet', 0);
 $('pause').onclick = () => go('Pause');
 $('now').onclick = () => go('MixNow');
+// macOS only delivers the drop (to Go, with real paths) if the page accepts the drag.
+let dragTimer;
+const dragging = on => { clearTimeout(dragTimer); $('drop').hidden = !on; if (on) dragTimer = setTimeout(() => dragging(false), 1500); };
+for (const type of ['dragenter', 'dragover']) addEventListener(type, e => {
+  if (!e.dataTransfer.types.includes('Files')) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'copy';
+  dragging(true);
+});
+addEventListener('dragleave', e => { if (!e.relatedTarget) dragging(false); });
+addEventListener('drop', e => { e.preventDefault(); dragging(false); });
+
+const system = matchMedia('(prefers-color-scheme: dark)');
+const applyTheme = () => { document.documentElement.dataset.theme = state?.settings.theme || (system.matches ? 'dark' : 'light'); };
+system.onchange = applyTheme;
+applyTheme();
+$('theme').onchange = () => { settings({ theme: $('theme').value }); applyTheme(); };
+$('files').onclick = () => go('ImportFiles');
 $('import').onclick = () => go('ImportFolder');
 $('four').onchange = () => settings({ decks: $('four').checked ? 4 : 2 });
 $('online').onchange = () => settings({ onlineLyrics: $('online').checked });
@@ -482,7 +570,7 @@ async function poll() {
       tracks = await api.Tracks() ?? [];
       byId = new Map(tracks.map(t => [t.id, t]));
       details.clear();
-      if (s.progress.done === s.progress.total) waves.clear();
+      if (s.progress.done === s.progress.total) { waves.clear(); tiles.clear(); }
       renderTable();
       await loadSet();
     } else if (!was || was.current !== s.current || was.auto !== s.auto) renderSet();
@@ -494,6 +582,8 @@ async function poll() {
     $('now').disabled = s.mixing >= 0 || !s.next;
     $('four').checked = s.settings.decks === 4;
     $('online').checked = s.settings.onlineLyrics;
+    if ($('theme').value !== s.settings.theme) $('theme').value = s.settings.theme;
+    applyTheme();
     $('four').disabled = s.auto;
     if (!$('volume').matches(':active')) $('volume').value = s.volume;
   } catch (e) { console.error(e); }
