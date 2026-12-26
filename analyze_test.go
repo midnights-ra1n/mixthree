@@ -68,6 +68,26 @@ func TestAnalyzeFindsTempoGridAndKey(t *testing.T) {
 	}
 }
 
+// Loud hi-hats and a bass line between the beats must not pull the grid half a beat away.
+func TestGridIgnoresOffbeatHats(t *testing.T) {
+	const bpm, off = 141.0, 0.4
+	pcm, beat, r := synth(bpm, off, 64, []float64{110}), 60/bpm, rand.New(rand.NewSource(2))
+	var n1, n2 float64
+	for b := 0; b < 64*4; b++ {
+		for i, s := 0, int((off+(float64(b)+0.5)*beat)*sampleRate); i < 4000 && 2*(s+i)+1 < len(pcm); i++ {
+			n := r.Float64()*2 - 1
+			v := int16(9000 * (n - 2*n1 + n2) / 2 * math.Exp(-float64(i)/900)) // no low end, like real hats
+			n1, n2 = n, n1
+			pcm[2*(s+i)] = max(-30000, min(30000, pcm[2*(s+i)]/2+v)) // hats are often off-centre
+			pcm[2*(s+i)+1] = pcm[2*(s+i)]
+		}
+	}
+	a, _ := analyze(pcm, nil, 0)
+	if d := math.Remainder(a.Offset-off, beat); math.Abs(d) > 0.015 || math.Abs(a.BPM-bpm) > 0.02 {
+		t.Errorf("bpm %.3f, beat off by %.0f ms", a.BPM, d*1000)
+	}
+}
+
 // MIXTHREE_FILE=/path/song.m4a go test -run RealFile -v
 func TestRealFile(t *testing.T) {
 	p := os.Getenv("MIXTHREE_FILE")

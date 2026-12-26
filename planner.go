@@ -4,12 +4,13 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"sync"
 	"time"
 )
 
 const (
 	maxStretch = 0.08 // beyond this a tempo change is audible, so the tracks are not overlapped
-	minPlay    = 24   // bars a track plays at least between two transitions
+	minPlay    = 40   // bars a track plays at least between two transitions
 )
 
 const (
@@ -53,6 +54,9 @@ type Transition struct {
 	Layer      *Layer   `json:"layer,omitempty"`
 	Why        []string `json:"why"`
 	Edited     bool     `json:"edited"`
+	BarB       float64  `json:"barB"`    // seconds of the incoming track per bar of the plan
+	Chorus     bool     `json:"chorus"`  // goes from one chorus to the other
+	Duck       bool     `json:"duck"`    // both sing: their mids take turns
 	InTime     bool     `json:"inTime"`  // measured on the real sound, and corrected if needed
 	Checked    bool     `json:"checked"` // nothing left to measure
 	Nudge      float64  `json:"nudge"`   // seconds BStart was moved by that comparison
@@ -164,7 +168,7 @@ func newGrid(t *Track, mult float64) grid {
 		g.bars = nil
 		for i := 0; i+1 < len(t.Bars); i += 2 {
 			a, b := t.Bars[i], t.Bars[i+1]
-			g.bars = append(g.bars, Bar{(a.Energy + b.Energy) / 2, (a.Low + b.Low) / 2, max(a.Vocal, b.Vocal)})
+			g.bars = append(g.bars, Bar{(a.Energy + b.Energy) / 2, (a.Low + b.Low) / 2, max(a.Vocal, b.Vocal), (a.Chorus + b.Chorus) / 2})
 		}
 		g.dur, g.step, g.head = g.dur*2, 4, g.head/2
 	}
@@ -211,6 +215,7 @@ func mean(bars []Bar, from, to int, f func(Bar) float64) float64 {
 
 func energy(b Bar) float64 { return b.Energy }
 func vocal(b Bar) float64  { return b.Vocal }
+func chorus(b Bar) float64 { return b.Chorus }
 
 // valid also guards plans typed by the user or read from disk.
 func (p Plan) valid(a, b grid) bool {
@@ -236,9 +241,28 @@ func tedium(bars, loop int) float64 {
 	return 0.02*n + 0.1*math.Max(0, n-4)
 }
 
-func (p Plan) score(a, b grid) float64 {
+// after is the first bar of the incoming track heard alone.
+func (p Plan) after() int {
+	switch {
+	case p.Style == styleCut:
+		return p.BIn
+	case p.BLoop > 0:
+		return p.BIn + p.BLoop
+	}
+	return p.BIn + p.Bars
+}
+
+// chorusToChorus tells how much the plan leaves one chorus to land in the other.
+func (p Plan) chorusToChorus(a, b grid) float64 {
+	return math.Min(mean(a.bars, p.AOut-4, p.AOut+min(4, p.Bars), chorus), mean(b.bars, p.after(), p.after()+8, chorus))
+}
+
+// score rates a plan; first is the earliest bar the outgoing track may leave.
+func (p Plan) score(a, b grid, first int) float64 {
 	n := float64(p.Bars)
-	s := 1.3*math.Min(0.95, float64(p.AOut)/float64(len(a.bars))) - 1.2*float64(p.BIn)/float64(len(b.bars))
+	la, lb := float64(len(a.bars)), float64(len(b.bars))
+	// Half a track is enough: past that, what fits best wins over playing on to the end.
+	s := math.Min(1, float64(p.AOut-first+minPlay)/(0.5*la)) + 0.1*float64(p.AOut)/la - 0.6*float64(p.BIn)/lb
 	bMean := 0.0
 	for j := 0; j < p.Bars; j++ {
 		ba := a.bars[p.aBar(j)]
@@ -249,7 +273,7 @@ func (p Plan) score(a, b grid) float64 {
 		if p.Style != styleCut {
 			bb := b.bars[p.bBar(j)]
 			bMean += bb.Energy / n
-			s -= 3 * ba.Vocal * bb.Vocal / n
+			s -= 2.5 * ba.Vocal * bb.Vocal / n
 			s -= 0.6 * math.Max(0, 0.45-math.Max(ba.Energy, bb.Energy)) / n
 		}
 		if ba.Energy < 0.15 {
@@ -259,24 +283,22 @@ func (p Plan) score(a, b grid) float64 {
 			s -= 0.8 * ba.Vocal / math.Ceil(n/4)
 		}
 	}
-	after := p.BIn + p.Bars
-	if p.BLoop > 0 {
-		after = p.BIn + p.BLoop
+	after := p.after()
+	level := mean(b.bars, after, after+8, energy)
+	s += 0.4 * math.Max(0, mean(b.bars, after, after+4, energy)-bMean) // land on the drop
+	s -= 0.8 * math.Max(0, 0.5-level)                                  // no hole once the first track is gone
+	s -= 1.2 * math.Abs(mean(a.bars, p.AOut-4, p.AOut, energy)-level)  // no jump in intensity either
+	if p.Style == styleBlend {
+		s += 0.9*p.chorusToChorus(a, b) + 0.12*math.Log2(n/8)
 	}
-	if p.Style == styleCut {
-		after = p.BIn
-	}
-	s += 0.9 * math.Max(0, mean(b.bars, after, after+4, energy)-bMean) // land on the drop
-	s -= 0.8 * math.Max(0, 0.5-mean(b.bars, after, after+8, energy))   // no hole once the first track is gone
 	if p.ALoop > 0 {
 		l := p.AOut + p.APlay
 		s -= 0.6*mean(a.bars, l, l+p.ALoop, vocal) + tedium(p.Bars-p.APlay, p.ALoop)
+	} else if end := p.AOut + p.Bars; end < len(a.bars) { // leaving while the chorus goes on sounds torn off
+		s -= 0.5 * mean(a.bars, end, end+4, chorus)
 	}
 	if p.BLoop > 0 {
 		s -= 0.05 + 0.6*mean(b.bars, p.BIn, p.BIn+p.BLoop, vocal) + tedium(p.Bars, p.BLoop)
-	}
-	if p.Style == styleBlend {
-		s += 0.3 * math.Log2(n/8)
 	}
 	return s
 }
@@ -311,7 +333,13 @@ func planTransition(a, b, next *Track, since float64, edit *Plan, checks map[str
 	}
 
 	tr.Plan, tr.From, tr.To, tr.Rate = best, a.ID, b.ID, rate
-	tr.Seconds = float64(best.Bars) * ga.dur
+	tr.Seconds, tr.BarB = float64(best.Bars)*ga.dur, gb.dur
+	tr.Chorus = best.Style == styleBlend && best.chorusToChorus(ga, gb) > 0.5
+	if best.Style != styleCut {
+		for j := 0; j < best.Bars; j++ {
+			tr.Duck = tr.Duck || ga.bars[best.aBar(j)].Vocal*gb.bars[best.bBar(j)].Vocal > 0.2
+		}
+	}
 	tr.AStart, tr.BStart = ga.time(best.AOut), gb.time(best.BIn)
 	if best.ALoop > 0 {
 		tr.ALoopStart, tr.ALoopLen = ga.time(best.AOut+best.APlay), float64(best.ALoop)*ga.dur
@@ -351,13 +379,30 @@ func verdict(c Check, tr Transition) string {
 	return fmt.Sprintf("Calage contrôlé sur le son et corrigé de %.0f ms", math.Abs(c.Late)*1000)
 }
 
+var chosen sync.Map // replanning a long set must be instant
+
 // choosePlan tries every sensible exit, entry, length and loop, and keeps the best score.
 func choosePlan(ga, gb grid, style string, lengths []int, first int) (best Plan, ok bool) {
+	type question struct { // tracks never change, so their addresses identify the answer
+		a, b  *Track
+		style string
+		blend bool
+		first int
+	}
+	type answer struct {
+		plan Plan
+		ok   bool
+	}
+	q := question{ga.t, gb.t, style, len(lengths) > 2, first}
+	if known, found := chosen.Load(q); found {
+		return known.(answer).plan, known.(answer).ok
+	}
+	defer func() { chosen.Store(q, answer{best, ok}) }()
 	top := math.Inf(-1)
-	for _, from := range []int{max(first, len(ga.bars)/2), first, 0} { // relax for short tracks
+	for _, from := range []int{max(first, len(ga.bars)/3), first, max(0, first-minPlay+4)} { // relax for short tracks
 		for _, n := range lengths {
 			aLoops := [][2]int{{0, 0}, {4, 0}, {2, 0}, {4, n / 2}}
-			bIns, bLoops := gb.phrases(0, max(1, len(gb.bars)*2/5), gb.step/2), []int{0, 4}
+			bIns, bLoops := gb.phrases(0, max(1, len(gb.bars)/2), gb.step/2), []int{0, 4}
 			if style == styleCut {
 				aLoops, bLoops = [][2]int{{1, 0}, {2, 0}}, []int{0}
 			}
@@ -372,7 +417,7 @@ func choosePlan(ga, gb grid, style string, lengths []int, first int) (best Plan,
 							if !p.valid(ga, gb) {
 								continue
 							}
-							if s := p.score(ga, gb); s > top {
+							if s := p.score(ga, gb, first); s > top {
 								top, best = s, p
 							}
 						}
@@ -437,15 +482,14 @@ func explain(tr Transition, a, b *Track, ga, gb grid, dist int, mult float64) []
 		why = append(why, tempo, "Tonalités éloignées : passage court et filtré")
 	}
 	if p.Style != styleCut {
-		clash := 0.0
-		for j := 0; j < p.Bars; j++ {
-			clash = max(clash, ga.bars[p.aBar(j)].Vocal*gb.bars[p.bBar(j)].Vocal)
-		}
-		if clash < 0.2 {
-			why = append(why, "Les voix ne se chevauchent pas")
+		if tr.Duck {
+			why = append(why, "Les deux chantent par moments : les médiums passent de l'un à l'autre")
 		} else {
-			why = append(why, "Les voix se croisent par moments : à vérifier à l'oreille")
+			why = append(why, "Les voix ne se chevauchent pas")
 		}
+	}
+	if tr.Chorus {
+		why = append(why, "De refrain à refrain, sans attendre la fin du titre")
 	}
 	if p.ALoop > 0 {
 		why = append(why, fmt.Sprintf("Boucle de %s (%.1f s) sur le titre sortant", bars(p.ALoop), tr.ALoopLen))

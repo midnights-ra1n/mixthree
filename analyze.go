@@ -11,6 +11,7 @@ type Bar struct {
 	Energy float64 `json:"e"`
 	Low    float64 `json:"l"`
 	Vocal  float64 `json:"v"`
+	Chorus float64 `json:"c"` // how much it belongs to the part that keeps coming back
 }
 
 type Analysis struct {
@@ -96,6 +97,7 @@ const (
 
 type onsets struct {
 	flux, low []float64         // attack strength, all bands / bass only
+	punch     []float64         // attacks of kick, bass and snare, without the hi-hats
 	bands     [][nBands]float64 // log energy
 }
 
@@ -106,8 +108,9 @@ func detectOnsets(x []float64) onsets {
 		edges[i] = max(i+1, int(math.Pow(511, float64(i)/nBands)))
 	}
 	prev := make([]float64, onsetN/2)
+	var body, snare []float64
 	spectra(x, onsetN, onsetHop, func(i int, mag []float64) {
-		var f, l float64
+		var f, l, m, h float64
 		var b [nBands]float64
 		for band := 0; band < nBands; band++ {
 			for k := edges[band]; k < max(edges[band+1], edges[band]+1) && k < len(mag); k++ {
@@ -117,14 +120,25 @@ func detectOnsets(x []float64) onsets {
 					if k <= 7 {
 						l += d
 					}
+					if k >= 6 && k < 30 { // 130-650 Hz
+						m += d
+					} else if k >= 30 && k < 120 { // up to 2.6 kHz
+						h += d
+					}
 				}
 				prev[k] = v
 				b[band] += v
 			}
 		}
 		o.flux, o.low, o.bands = append(o.flux, f), append(o.low, l), append(o.bands, b)
+		body, snare = append(body, m), append(snare, h)
 	})
 	o.flux, o.low = sharpen(o.flux), sharpen(o.low)
+	body, snare = sharpen(body), sharpen(snare)
+	o.punch = make([]float64, len(o.low))
+	for i := range o.punch {
+		o.punch[i] = (o.low[i] + body[i] + snare[i]) / 3
+	}
 	return o
 }
 
@@ -163,6 +177,29 @@ func pulse(env []float64, bpm float64) float64 {
 		s += cmplx.Abs(acc)
 	}
 	return s / float64(len(env))
+}
+
+// comb averages env on a regular beat.
+func comb(env []float64, phase, period float64) float64 {
+	s, n := 0.0, 0.0
+	for q := phase; q < float64(len(env)); q += period {
+		if q >= 0 {
+			s += at(env, q)
+			n++
+		}
+	}
+	return s / math.Max(1, n)
+}
+
+// bestComb finds the phase between from and to where the beat hits hardest.
+func bestComb(env []float64, from, to, period float64) (phase, top float64) {
+	top = -1
+	for p := from; p < to; p += 0.25 {
+		if s := comb(env, p, period); s > top {
+			phase, top = p, s
+		}
+	}
+	return
 }
 
 func at(x []float64, p float64) float64 {
@@ -214,7 +251,7 @@ func findTempo(o onsets, hint float64) (bpm, phase, conf float64) {
 		}
 		return b, top
 	}
-	// Autocorrelation also peaks at 2/3 or 3/4 of the real tempo: keep the ratio with the strongest pulse.
+	// Autocorrelation also peaks at 2/3 or 3/4 of the real tempo: keep the ratio whose beats hit hardest.
 	guess, top, ratios := bpm, -1.0, []float64{1, 1.5, 2. / 3, 4. / 3, 0.75}
 	if hint > 0 {
 		guess, bpm, conf, ratios = hint, hint, 1, ratios[:1]
@@ -225,25 +262,31 @@ func findTempo(o onsets, hint float64) (bpm, phase, conf float64) {
 			continue
 		}
 		oct := math.Log2(c/122) / 0.75
-		if b, s := refine(c, [2]float64{1.5, 0.1}); s*math.Exp(-oct*oct/2) > top {
-			bpm, top = b, s*math.Exp(-oct*oct/2)
+		b, _ := refine(c, [2]float64{1.5, 0.1}, [2]float64{0.12, 0.005})
+		_, hit := bestComb(o.punch, 0, 60*onsetFPS/b, 60*onsetFPS/b)
+		// Every other beat hits just as hard: the square root settles for the faster count.
+		if hit *= math.Sqrt(b) * math.Exp(-oct*oct/2); hit > top {
+			bpm, top = b, hit
 		}
 	}
 	bpm, _ = refine(bpm, [2]float64{0.12, 0.005}, [2]float64{0.008, 0.0005})
-	if r := math.Round(bpm); math.Abs(bpm-r) < 0.03 {
+	// Most music is made at a whole tempo, but a wrong one would drift: round only if the beats agree.
+	if r := math.Round(bpm); math.Abs(bpm-r) < 0.03 && pulse(env, r) > 0.985*pulse(env, bpm) {
 		bpm = r
 	}
 	period := 60 * onsetFPS / bpm
-	top = -1
-	for p := 0.0; p < period; p += 0.25 {
-		s := 0.0
-		for q := p; q < float64(len(env)); q += period {
-			s += at(env, q) + at(o.low, q)
-		}
-		if s > top {
-			top, phase = s, p
-		}
+	all := make([]float64, len(env))
+	for i := range all {
+		all[i] = env[i] + o.low[i]
 	}
+	phase, _ = bestComb(all, 0, period, period)
+	// Off-beat hi-hats or bass can win that vote: the beat is where kick and snare strike.
+	near := period / 10
+	_, on := bestComb(o.punch, phase-near, phase+near, period)
+	if _, off := bestComb(o.punch, phase+period/2-near, phase+period/2+near, period); off > on {
+		phase, _ = bestComb(all, phase+period/2-near, phase+period/2+near, period)
+	}
+	phase = math.Mod(phase+period, period)
 	return bpm, phase, conf
 }
 
@@ -398,8 +441,9 @@ func analyze(pcm []int16, vocals []span, hint float64) (Analysis, []byte) {
 	loud, topBass := quantile(rms, 0.9)+1e-9, quantile(bass, 0.9)+1e-9
 	for i := range rms {
 		t := a.Offset + float64(i)*a.barDur()
-		a.Bars = append(a.Bars, Bar{round3(clamp01(rms[i] / loud)), round3(clamp01(bass[i] / topBass)), round3(vocalLevel(vocals, t, t+a.barDur()))})
+		a.Bars = append(a.Bars, Bar{round3(clamp01(rms[i] / loud)), round3(clamp01(bass[i] / topBass)), round3(vocalLevel(vocals, t, t+a.barDur())), 0})
 	}
+	markChorus(a.Bars, pool(o.bands, phase, beat))
 	a.Gain = 1
 	if loud > 1e-6 {
 		a.Gain = math.Max(0.35, math.Min(2.5, 0.2/loud))
@@ -413,6 +457,71 @@ func analyze(pcm []int16, vocals []span, hint float64) (Analysis, []byte) {
 	db := 20 * math.Log10(loud)
 	a.Energy = round3(0.45*clamp01((db+22)/14) + 0.3*clamp01(float64(attacks)/a.Duration/7) + 0.25*clamp01((bpm-70)/80))
 	return a, waveform(mono, low, mid)
+}
+
+// markChorus looks for the loud, sung passages that come back several times.
+func markChorus(bars []Bar, beats [][nBands]float64) {
+	const span = 8
+	n := min(len(bars), len(beats)/4)
+	if n < 4*span {
+		return
+	}
+	feat := make([][]float64, n) // a bar is the shape of its four beats, level removed
+	for i := range feat {
+		for _, b := range beats[i*4 : i*4+4] {
+			feat[i] = append(feat[i], b[:]...)
+		}
+	}
+	for k := range feat[0] { // what never changes in the track says nothing
+		m := 0.0
+		for i := range feat {
+			m += feat[i][k] / float64(n)
+		}
+		for i := range feat {
+			feat[i][k] -= m
+		}
+	}
+	for i := range feat {
+		l := 1e-9
+		for _, v := range feat[i] {
+			l += v * v
+		}
+		for k := range feat[i] {
+			feat[i][k] /= math.Sqrt(l)
+		}
+	}
+	back := make([]float64, n-span+1) // likeness of the 8 bars starting here to their best two returns
+	for i := range back {
+		var best [2]float64
+		for j := range back {
+			if j > i-span && j < i+span {
+				continue
+			}
+			s := 0.0
+			for k := 0; k < span; k++ {
+				for f, v := range feat[i+k] {
+					s += v * feat[j+k][f] / span
+				}
+			}
+			if s > best[0] {
+				best[0], best[1] = s, best[0]
+			} else if s > best[1] {
+				best[1] = s
+			}
+		}
+		back[i] = best[0] + best[1]
+	}
+	score := make([]float64, n)
+	for i, b := range back {
+		s := b * mean(bars, i, i+span, func(b Bar) float64 { return b.Energy * b.Energy * (0.35 + b.Vocal) })
+		for k := i; k < i+span; k++ {
+			score[k] = math.Max(score[k], s)
+		}
+	}
+	lo, hi := quantile(score, 0.5), quantile(score, 0.95)
+	for i, s := range score {
+		bars[i].Chorus = round3(clamp01((s - lo) / (hi - lo + 1e-9)))
+	}
 }
 
 func round3(x float64) float64 { return math.Round(x*1000) / 1000 }

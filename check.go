@@ -113,10 +113,11 @@ func attacks(d *Deck, sec float64) []float64 {
 	return o.flux
 }
 
-// beatAt finds where attacks gather around the beat, up to a quarter beat away, and how clearly.
+// beatAt finds where attacks gather around the beat, up to an eighth of a beat away, and how clearly:
+// further off, it is a riff playing sixteenths and not a beat out of place.
 // env starts `skip` frames after a beat.
 func beatAt(env []float64, period, skip float64) (pos, strength float64) {
-	for p := -period / 4; p <= period/4; p += 0.25 {
+	for p := -period / 8; p <= period/8; p += 0.25 {
 		s, n := 0.0, 0.0
 		for q := math.Ceil((skip+period/4)/period)*period - skip + p; q < float64(len(env)); q += period {
 			s += at(env, q)

@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/dhowden/tag"
 )
@@ -28,6 +29,8 @@ type Line struct {
 	T    float64 `json:"t"`
 	Text string  `json:"text"`
 }
+
+const analysisVersion = 2 // raise it when analyze changes: older tracks are redone at startup
 
 // Track is never modified once stored: changes replace the pointer, so readers need no lock.
 type Track struct {
@@ -40,7 +43,9 @@ type Track struct {
 	Added  int64  `json:"added"`
 	Stamp  string `json:"stamp"` // size and mtime of the analysed file
 	Analysis
-	Lyrics []Line `json:"lyrics,omitempty"`
+	Lyrics  []Line `json:"lyrics,omitempty"`
+	Version int    `json:"version"` // of the analysis
+	Fixed   bool   `json:"fixed"`   // the user set the beat grid: never move it
 }
 
 type savedState struct {
@@ -146,7 +151,7 @@ func (l *Library) add(paths []string) int {
 			}
 			l.mu.Lock()
 			defer l.mu.Unlock()
-			if t := l.tracks[trackID(p)]; l.queued[p] || (t != nil && t.Stamp == stamp(p)) {
+			if t := l.tracks[trackID(p)]; l.queued[p] || (t != nil && t.Stamp == stamp(p) && t.Version == analysisVersion) {
 				return nil
 			}
 			select {
@@ -180,7 +185,7 @@ func stamp(path string) string {
 
 func (l *Library) worker() {
 	for p := range l.jobs {
-		t, err := l.scan(p, 0)
+		t, err := l.scan(p, l.get(trackID(p)), 0)
 		l.mu.Lock()
 		if err != nil {
 			l.progress.Failed = append(l.progress.Failed, filepath.Base(p)+" : "+err.Error())
@@ -204,13 +209,18 @@ func (l *Library) put(t *Track) {
 	l.dirty = true
 }
 
-func (l *Library) scan(path string, hint float64) (t *Track, err error) {
+// scan analyses a file, keeping what the user had set on its previous version.
+func (l *Library) scan(path string, old *Track, hint float64) (t *Track, err error) {
 	defer func() { // a malformed file must not take the app down
 		if r := recover(); r != nil {
 			err = fmt.Errorf("fichier illisible (%v)", r)
 		}
 	}()
-	t = &Track{ID: trackID(path), Path: path, Added: time.Now().Unix(), Stamp: stamp(path)}
+	t = &Track{ID: trackID(path), Path: path, Added: time.Now().Unix(), Stamp: stamp(path), Version: analysisVersion, Fixed: hint > 0}
+	keep := old != nil && old.Fixed && hint == 0
+	if keep {
+		hint, t.Fixed = old.BPM, true
+	}
 	pcm, err := decode(path)
 	if err != nil {
 		return nil, err
@@ -221,6 +231,16 @@ func (l *Library) scan(path string, hint float64) (t *Track, err error) {
 	t.readTags()
 	var wave []byte
 	t.Analysis, wave = analyze(pcm, detectVocals(path), hint)
+	if keep {
+		t.BPM = old.BPM
+		t.Offset = old.Offset
+	}
+	if old != nil {
+		t.Added = old.Added
+		if len(t.Lyrics) == 0 {
+			t.Lyrics = old.Lyrics
+		}
+	}
 	if err := os.WriteFile(l.wave(t.ID), wave, 0o644); err != nil {
 		return nil, err
 	}
@@ -301,6 +321,7 @@ func parseLRC(s string) []Line {
 // applyLyrics raises the vocal level of every bar covered by a lyric line.
 func (t *Track) applyLyrics() {
 	var spans []span
+	var texts []string
 	for i, line := range t.Lyrics {
 		if line.Text == "" {
 			continue
@@ -309,18 +330,41 @@ func (t *Track) applyLyrics() {
 		if i+1 < len(t.Lyrics) {
 			end = min(end, t.Lyrics[i+1].T)
 		}
-		spans = append(spans, span{line.T, end, 1})
+		spans, texts = append(spans, span{line.T, end, 1}), append(texts, line.Text)
 	}
 	if len(spans) == 0 {
 		return
 	}
+	// A line sung three times or more is the hook.
+	plain := func(s string) string {
+		return strings.Map(func(r rune) rune {
+			if unicode.IsLetter(r) || unicode.IsDigit(r) {
+				return unicode.ToLower(r)
+			}
+			return -1
+		}, s)
+	}
+	times := map[string]int{}
+	for _, line := range t.Lyrics {
+		times[plain(line.Text)]++
+	}
+	for i := range spans {
+		if times[plain(texts[i])] >= 3 {
+			spans[i].Level = 2
+		}
+	}
 	bars := slices.Clone(t.Bars)
 	for i := range bars {
 		from := t.Offset + float64(i)*t.barDur()
-		covered := 0.0
+		covered, hook := 0.0, 0.0
 		for _, s := range spans {
-			covered += max(0, min(s.End, from+t.barDur())-max(s.Start, from))
+			o := max(0, min(s.End, from+t.barDur())-max(s.Start, from))
+			covered += o
+			if s.Level == 2 {
+				hook += o
+			}
 		}
+		bars[i].Chorus = round3(max(bars[i].Chorus, 0.9*clamp01(hook/t.barDur())))
 		bars[i].Vocal = round3(max(bars[i].Vocal, 0.9*clamp01(covered/t.barDur())))
 	}
 	t.Bars = bars

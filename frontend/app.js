@@ -133,6 +133,7 @@ function drawVoice(g, t, x0, x1, y, h, from, secPerPx) {
   }
   g.globalAlpha = 1;
 }
+// Drawn over the sound, each line with a dark edge so it shows on loud passages too.
 function drawGrid(g, t, x0, x1, h, from, secPerPx) {
   const beat = 60 / t.bpm, showBeats = beat / secPerPx > 7;
   for (let i = Math.max(0, Math.ceil((from - t.offset) / beat)); ; i++) {
@@ -140,11 +141,42 @@ function drawGrid(g, t, x0, x1, h, from, secPerPx) {
     if (x > x1 || s > t.duration) break;
     const bar = i % 4 === 0, phrase = bar && (i / 4 - t.phrase + 800) % 8 === 0;
     if (!bar && !showBeats) continue;
-    g.fillStyle = phrase ? 'rgb(255 255 255 / .8)' : bar ? 'rgb(255 255 255 / .38)' : 'rgb(255 255 255 / .14)';
-    g.fillRect(x, 0, 1, h);
-    if (phrase) { g.beginPath(); g.moveTo(x - 4, 0); g.lineTo(x + 5, 0); g.lineTo(x + 0.5, 6); g.fill(); }
+    const tick = bar ? h : 8;
+    for (const y of bar ? [0] : [0, h - tick]) {
+      g.fillStyle = 'rgb(0 0 0 / .55)';
+      g.fillRect(x - 1, y, 3, tick);
+      g.fillStyle = phrase ? '#fff' : bar ? 'rgb(255 255 255 / .75)' : 'rgb(255 255 255 / .85)';
+      g.fillRect(x, y, 1, tick);
+    }
+    if (phrase) { g.fillStyle = '#fff'; g.beginPath(); g.moveTo(x - 5, 0); g.lineTo(x + 6, 0); g.lineTo(x + 0.5, 7); g.fill(); }
   }
 }
+// The part of a track that overlaps its neighbour in the set.
+const JOIN = '#35e08a';
+function drawJoinZone(g, x, len, h, label, full) {
+  g.fillStyle = 'rgb(53 224 138 / .2)';
+  g.fillRect(x, 0, Math.max(len, 2), h);
+  g.fillStyle = JOIN;
+  g.fillRect(x - 1, 0, full ? 3 : 2, h);
+  if (!full) return;
+  g.fillRect(x + len - 1, 0, 1, h);
+  g.font = '600 11px "Avenir Next"';
+  g.textAlign = 'left';
+  g.textBaseline = 'middle';
+  const w = g.measureText(label).width + 12;
+  g.fillRect(x - 1, h - 17, w, 14);
+  g.fillStyle = '#000';
+  g.fillText(label, x + 5, h - 9.5);
+}
+// How a track of the set is entered and left.
+function joins(id) {
+  const i = set.findIndex(s => s.id === id);
+  if (i < 0) return {};
+  const live = state.auto && state.next && state.current;
+  const out = live === id ? state.next : set[i].next, into = i > 0 ? (live === set[i - 1].id ? state.next : set[i - 1].next) : null;
+  return { out, into: into?.to === id ? into : null };
+}
+const overlap = n => n.style === 'cut' ? 0 : n.seconds * n.rate; // on the incoming track
 
 // ---- decks
 
@@ -157,30 +189,45 @@ const deckEls = [...LETTERS].map((letter, i) => {
   d.play = el('button', { className: 'wide', textContent: 'Lire', onclick: () => go('TogglePlay', i) });
   d.sync = el('button', { className: 'wide', textContent: 'Caler', title: 'Caler le tempo et les temps sur le deck qui joue', onclick: () => go('Sync', i) });
   d.loops = [1, 4, 8, 16].map(b => el('button', { textContent: b, title: `Boucle de ${b} temps`, onclick: () => go('Loop', i, b) }));
-  d.knobs = [['vol', 'Volume', 0], ['high', 'Aigus', 0], ['mid', 'Médiums', 0], ['low', 'Basses', 0]].map(([k, label]) => {
-    const input = el('input', { type: 'range', min: 0, max: 1, step: 0.01, oninput: () => go('Knob', i, k, +input.value), ondblclick: () => { input.value = k === 'vol' ? 1 : 0.5; input.oninput(); } });
+  const slider = (k, label, min, rest, title = '') => {
+    const input = el('input', { type: 'range', min, max: 1, step: 0.01, title, oninput: () => go('Knob', i, k, +input.value), ondblclick: () => { input.value = rest; input.oninput(); } });
     input.setAttribute('aria-label', `${label}, deck ${letter}`);
     return { k, label, input };
-  });
+  };
+  d.knobs = [slider('vol', 'Volume', 0, 1), slider('high', 'Aigus', 0, 0.5), slider('mid', 'Médiums', 0, 0.5), slider('low', 'Basses', 0, 0.5),
+    slider('filter', 'Filtre', -1, 0, 'À gauche : coupe les aigus. À droite : coupe les basses. Double-clic : neutre.')];
+  d.grid = el('button', { className: 'row', textContent: '1er temps ici', title: 'Cale la grille : la mesure commence sous le trait rouge', onclick: () => go('SetDownbeat', i) });
+  d.dose = el('input', { type: 'range', min: 0.05, max: 1, step: 0.01, value: 0.5, oninput: () => { for (const f of d.fx) if (state.decks[i][f.k] > 0) go('Knob', i, f.k, +d.dose.value); } });
+  d.dose.setAttribute('aria-label', `Dosage des effets, deck ${letter}`);
+  d.fx = [['echo', 'Écho', 'Répète le son, calé sur les temps'], ['reverb', 'Réverb', 'Place le son dans une grande salle'], ['flanger', 'Flanger', 'Souffle tournant, sur 8 temps'], ['phaser', 'Phaser', 'Balayage doux, sur 4 temps']].map(([k, textContent, title]) => (
+    { k, button: el('button', { textContent, title, onclick: () => go('Knob', i, k, state.decks[i][k] > 0 ? 0 : +d.dose.value) }) }));
   d.root = el('article', { className: 'deck' },
     el('div', { className: 'who' }, el('div', { className: 'letter', textContent: letter }), d.cover, el('div', {}, d.name, d.artist, d.nums)),
     el('div', { className: 'screen' }, d.canvas, d.lyric),
-    el('div', { className: 'ctl' }, el('div', { className: 'btns' }, d.play, d.sync, ...d.loops),
+    el('div', { className: 'ctl' }, el('div', { className: 'btns' }, d.play, d.sync, ...d.loops, d.grid),
+      el('div', { className: 'fx' }, ...d.fx.map(f => f.button), el('label', {}, 'Dosage', d.dose)),
       el('div', { className: 'knobs' }, ...d.knobs.flatMap(k => [el('span', { textContent: k.label }), k.input]))));
   d.root.setAttribute('aria-label', 'Deck ' + letter);
-  d.canvas.title = 'Glisser pour avancer ou reculer, molette pour zoomer. Bleu : basses, ambre : médiums, blanc : aigus, rose : voix.';
+  d.canvas.title = 'Glisser pour avancer ou reculer, molette pour zoomer. Bleu : basses, ambre : médiums, blanc : aigus, rose : voix, vert : transition.';
   d.canvas.onpointerdown = e => {
     const t = byId.get(state?.decks[i].id);
-    if (!t || e.button) return;
+    if (!t || e.button || state.mixing >= 0 && i < state.settings.decks) return; // nothing moves during an overlap
     d.canvas.setPointerCapture(e.pointerId);
-    const box = d.canvas.getBoundingClientRect(), whole = e.clientY - box.top > box.height - OVERVIEW, start = d.pos;
-    const place = x => { d.scrub = Math.max(0, Math.min(t.duration, whole ? (x - box.left - GUTTER) / (box.width - 2 * GUTTER) * t.duration : start - (x - e.clientX) * view / box.width * state.decks[i].rate)); };
-    if (whole) place(e.clientX);
-    d.canvas.onpointermove = m => place(m.clientX);
+    const box = d.canvas.getBoundingClientRect(), whole = e.clientY - box.top > box.height - OVERVIEW;
+    const next = waiting(i) ? state.next : null; // on the deck coming next, dragging chooses where it enters
+    const key = next ? 'entry' : 'scrub', start = next ? next.bStart : d.pos, speed = next ? next.rate : state.decks[i].rate;
+    let moved = false;
+    const place = x => { d[key] = Math.max(0, Math.min(t.duration, whole ? (x - box.left - GUTTER) / (box.width - 2 * GUTTER) * t.duration : start - (x - e.clientX) * view / box.width * speed)); };
+    if (whole) { place(e.clientX); moved = true; }
+    d.canvas.onpointermove = m => { if (moved || Math.abs(m.clientX - e.clientX) > 3) { moved = true; place(m.clientX); } };
     d.canvas.onpointerup = d.canvas.onpointercancel = async u => {
       d.canvas.onpointermove = d.canvas.onpointerup = d.canvas.onpointercancel = null;
-      if (d.scrub != null && u.type === 'pointerup') { await go('Seek', i, d.scrub); d.pos = d.scrub; d.hold = performance.now() + 150; }
-      d.scrub = null;
+      const at = d[key];
+      if (moved && at != null && u.type === 'pointerup') {
+        if (next) await enterAt(next, t, at);
+        else { await go('Seek', i, at); d.pos = at; d.hold = performance.now() + 150; }
+      }
+      d[key] = null;
     };
   };
   d.canvas.addEventListener('wheel', e => {
@@ -211,6 +258,18 @@ function follow(d, s, now) {
   return d.pos;
 }
 
+const waiting = i => state.auto && i === state.nextDeck && state.next && state.mixing < 0;
+const planOf = n => ({ style: n.style, bars: n.bars, aOut: n.aOut, bIn: n.bIn, aLoop: n.aLoop, aPlay: n.aPlay, bLoop: n.bLoop });
+async function enterAt(n, t, sec) {
+  const bIn = Math.max(0, Math.round((sec - t.offset) / n.barB));
+  if (bIn === n.bIn) return;
+  try {
+    await call('EditTransition', n.from, n.to, { ...planOf(n), bIn });
+    state.next = { ...n, bIn, bStart: t.offset + bIn * n.barB }; // until the engine confirms
+    toast(`${t.title} entrera à ${clock(t.offset + bIn * n.barB)}`);
+  } catch { /* already shown */ }
+}
+
 function paintDeck(i, now) {
   const d = deckEls[i], s = state.decks[i], t = byId.get(s.id);
   if (d.id !== s.id || d.track !== t) {
@@ -228,37 +287,41 @@ function paintDeck(i, now) {
   setText(d.play, s.playing ? 'Pause' : 'Lire');
   d.play.setAttribute('aria-pressed', s.playing);
   d.loops.forEach((b, k) => b.setAttribute('aria-pressed', !!t && s.looping && Math.abs(s.loopLen - [1, 4, 8, 16][k] * 60 / t.bpm) < 0.001));
+  for (const f of d.fx) f.button.setAttribute('aria-pressed', s[f.k] > 0);
   for (const k of d.knobs) if (document.activeElement !== k.input || !k.input.matches(':active')) k.input.value = s[k.k];
 
   const [g, w, h] = fit(d.canvas), wh = h - OVERVIEW, sec = view / w, x0 = Math.round(w * HEAD);
   if (!t) { setText(d.lyric, ''); return; }
   const pos = follow(d, s, now), next = state.next;
   const rate = s.playing ? s.rate : (i === state.nextDeck && next ? next.rate : 1), px = sec * rate;
+  const PARK = 0.22 * w; // a track whose turn is far off waits here, in sight, then slides in on the beat
   let head = pos, start = 0;
-  const upcoming = i === state.nextDeck && next && state.mixing < 0 && d.scrub == null;
-  if (upcoming) { // place the next track where it will come in
+  const upcoming = waiting(i);
+  if (upcoming) {
     const c = state.decks[state.curDeck];
-    const wait = (next.aStart - (deckEls[state.curDeck].pos ?? c.pos)) / c.rate + (next.style === 'cut' ? next.seconds : 0);
-    head = next.bStart - wait * rate;
-    start = Math.max(0, x0 + wait / sec);
+    const wait = (next.aStart - (deckEls[state.curDeck].scrub ?? deckEls[state.curDeck].pos ?? c.pos)) / c.rate + (next.style === 'cut' ? next.seconds : 0);
+    const ahead = Math.max(0, Math.min(PARK, wait / sec));
+    head = (d.entry ?? next.bStart) - ahead * px;
+    start = d.entry != null ? 0 : x0 + ahead;
   }
-  const X = p => x0 + (p - head) / px, from = p => head + (p - x0) * px;
+  const X = p => x0 + (p - head) / px, from = p => head + (p - x0) * px, { out, into } = joins(t.id);
   const zone = (a, len, color) => { g.fillStyle = color; g.fillRect(X(a), 0, len / px, wh); };
   if (s.looping) zone(s.loopIn, s.loopLen, '#17483a');
   else if (upcoming && next.bLoopTimes > 1) zone(next.bStart, next.bLoopLen, '#17483a');
-  if (i === state.curDeck && state.auto && next && state.mixing < 0) { // where this deck leaves
-    zone(next.aStart, next.seconds * rate, '#2c2c2c');
-    if (next.aLoopLen) zone(next.aLoopStart, next.aLoopLen, '#17483a');
-    g.fillStyle = '#fff';
-    g.fillRect(X(next.aStart), 0, 2, wh);
-  }
+  else if (out?.aLoopLen) zone(out.aLoopStart, out.aLoopLen, '#17483a');
   if (start < w) {
-    drawGrid(g, t, start, w, wh, from(start), px);
     drawWave(g, t, start, w, 5, wh - 10, from(start), px, sec);
+    if (upcoming && start > 0) { // what will be skipped stays visible, faintly
+      g.globalAlpha = 0.25;
+      drawWave(g, t, 0, start, 5, wh - 10, from(0), px, sec);
+      g.globalAlpha = 1;
+    }
+    drawGrid(g, t, start, w, wh, from(start), px);
     drawVoice(g, t, start, w, wh - 3, 3, from(start), px);
   }
-  g.fillStyle = 'rgb(0 0 0 / .45)'; // already played
-  g.fillRect(0, 0, x0, wh);
+  if (!upcoming) { g.fillStyle = 'rgb(0 0 0 / .45)'; g.fillRect(0, 0, x0, wh); } // already played
+  if (into) drawJoinZone(g, X(d.entry ?? into.bStart), overlap(into) / px, wh, 'Entrée', true);
+  if (out) drawJoinZone(g, X(out.aStart), out.aLoopLen ? (out.aLoopStart + out.aLoopLen - out.aStart) / px : out.seconds / px, wh, 'Sortie', true);
   g.fillStyle = '#ff2d2d';
   g.fillRect(x0 - 1, 0, 2, wh);
 
@@ -268,6 +331,11 @@ function paintDeck(i, now) {
   drawVoice(g, t, GUTTER, r, h - 3, 2, 0, whole);
   g.fillStyle = 'rgb(0 0 0 / .6)';
   g.fillRect(GUTTER, oy, at - GUTTER, oh);
+  g.save();
+  g.translate(0, oy);
+  if (into) drawJoinZone(g, GUTTER + (d.entry ?? into.bStart) / whole, overlap(into) / whole, oh);
+  if (out) drawJoinZone(g, GUTTER + out.aStart / whole, Math.min(out.seconds, t.duration - out.aStart) / whole, oh);
+  g.restore();
   g.fillStyle = '#ff2d2d';
   g.fillRect(at - 1, oy - 1, 2, oh + 3);
   // both from the same whole second, so they always add up to the track's length
@@ -447,6 +515,7 @@ function renderSelection() {
     kids.push(...LETTERS.split('').map((l, i) => el('button', { textContent: l, title: 'Charger sur le deck ' + l, onclick: () => go('LoadDeck', i, t.id) })), bpm,
       el('button', { textContent: '÷2', title: 'Tempo divisé par deux', onclick: () => fix(t.bpm / 2) }), el('button', { textContent: '×2', title: 'Tempo doublé', onclick: () => fix(t.bpm * 2) }),
       el('button', { textContent: 'Décaler d’un temps', title: 'Quand le premier temps de la mesure est mal placé', onclick: () => go('ShiftBeat', t.id, 1) }),
+      ...[-5, 5].map(ms => el('button', { textContent: (ms > 0 ? '+' : '−') + '5 ms', title: 'Affiner la grille : ' + (ms > 0 ? 'plus tard' : 'plus tôt'), onclick: () => go('ShiftGrid', t.id, ms / 1000) })),
       el('button', { textContent: 'Finder', title: 'Montrer dans le Finder', onclick: () => go('Reveal', t.id) }));
   }
   const add = ids.filter(id => !set.some(s => s.id === id));
@@ -480,7 +549,7 @@ function renderSet() {
     if (!n) return;
     const key = n.from + '>' + n.to, loops = [n.aLoop, n.bLoopTimes > 1].filter(Boolean).length;
     const join = el('button', { className: 'join', onclick: () => { openJoin = openJoin === key ? null : key; renderSet(); $('items').querySelector('[aria-expanded=true]')?.scrollIntoView({ block: 'center' }); } },
-      `${STYLES[n.style]}, ${num(n.seconds)} s`, el('span', { textContent: [loops ? plural(loops, 'boucle') : '', n.layer ? '3 decks' : '', n.edited ? 'modifié' : '', n.inTime ? 'calé' : ''].filter(Boolean).join(', ') }), el('i', { textContent: 'à ' + clock(n.aStart) }));
+      `${STYLES[n.style]}, ${num(n.seconds)} s`, el('span', { textContent: [loops ? plural(loops, 'boucle') : '', n.layer ? '3 decks' : '', n.chorus ? 'refrain' : '', n.edited ? 'modifié' : '', n.inTime ? 'calé' : ''].filter(Boolean).join(', ') }), el('i', { textContent: 'à ' + clock(n.aStart) }));
     join.style.setProperty('--ka', keyColor(t.key));
     join.style.setProperty('--kb', keyColor(byId.get(n.to)?.key ?? 0));
     join.setAttribute('aria-expanded', openJoin === key);
@@ -506,7 +575,7 @@ function renderEditor() {
   box.hidden = !n;
   if (!n) return;
   const a = byId.get(n.from), b = byId.get(n.to);
-  const plan = { style: n.style, bars: n.bars, aOut: n.aOut, bIn: n.bIn, aLoop: n.aLoop, aPlay: n.aPlay, bLoop: n.bLoop };
+  const plan = planOf(n);
   const edit = async patch => { await go('EditTransition', n.from, n.to, { ...plan, ...patch }); loadSet(); };
   const step = (label, value, down, up) => el('div', { className: 'step' }, el('span', { textContent: label }),
     ...[['−', down], [null], ['+', up]].map(([sign, patch]) => {

@@ -85,6 +85,8 @@ type Deck struct {
 	eq                           [4]biquad
 	mem                          [4][2]memory
 	eqFor                        [4]float64
+	fx                           effects
+	autoMid, autoEcho            float64 // mids multiplied, echo added by the automatic mix
 	filtering                    bool
 }
 
@@ -95,7 +97,7 @@ func newDeck() *Deck {
 }
 
 // release hands the deck back to its knobs.
-func (d *Deck) release() { d.autoVol, d.autoLow, d.autoFilter = 1, 1, 0 }
+func (d *Deck) release() { d.autoVol, d.autoLow, d.autoMid, d.autoFilter, d.autoEcho = 1, 1, 1, 0, 0 }
 
 func (d *Deck) frames() int { return len(d.pcm) / 2 }
 
@@ -175,10 +177,26 @@ func (d *Deck) match(p int) int {
 
 // render mixes one hop into out and advances. Speed changes keep the pitch (WSOLA).
 func (d *Deck) render(out *[hop][2]float64) {
-	if !d.playing || d.track == nil {
-		d.gain, d.peak = 0, 0
+	if d.track == nil {
 		return
 	}
+	var dry [hop][2]float64
+	if d.playing {
+		d.play(&dry)
+	} else {
+		d.gain = 0
+	}
+	d.fx.process(&dry, 60/(d.track.BPM*d.rate), d.autoEcho)
+	d.peak = 0
+	for i, f := range dry {
+		out[i][0] += f[0]
+		out[i][1] += f[1]
+		d.peak = math.Max(d.peak, math.Max(math.Abs(f[0]), math.Abs(f[1])))
+	}
+}
+
+// play reads one hop of the track through equaliser and fader, and moves on.
+func (d *Deck) play(out *[hop][2]float64) {
 	p := int(math.Round(d.pos))
 	target := d.vol * d.vol * d.autoVol * d.track.Gain
 	shift := 0
@@ -191,7 +209,6 @@ func (d *Deck) render(out *[hop][2]float64) {
 	}
 	d.tune()
 	base, step := p+shift, (target-d.gain)/hop
-	d.peak = 0
 	for i := range out {
 		l, r := d.frame(base + i)
 		if base != d.cont {
@@ -206,10 +223,7 @@ func (d *Deck) render(out *[hop][2]float64) {
 			l, r = d.eq[k].run(&d.mem[k][0], l), d.eq[k].run(&d.mem[k][1], r)
 		}
 		d.gain += step
-		l, r = l*d.gain, r*d.gain
-		out[i][0] += l
-		out[i][1] += r
-		d.peak = math.Max(d.peak, math.Max(math.Abs(l), math.Abs(r)))
+		out[i] = [2]float64{l * d.gain, r * d.gain}
 	}
 	d.cont = base + hop
 	d.advance(hop * d.rate)
@@ -239,8 +253,8 @@ func (d *Deck) tune() {
 	if low != d.eqFor[0] {
 		d.eq[0], d.eqFor[0] = shelf(200, eqDB(low), false), low
 	}
-	if d.mid != d.eqFor[1] {
-		d.eq[1], d.eqFor[1] = peak(1000, 0.5, eqDB(d.mid)), d.mid
+	if mid := d.mid * d.autoMid; mid != d.eqFor[1] {
+		d.eq[1], d.eqFor[1] = peak(1000, 0.5, eqDB(mid)), mid
 	}
 	if d.high != d.eqFor[2] {
 		d.eq[2], d.eqFor[2] = shelf(5000, eqDB(d.high), true), d.high

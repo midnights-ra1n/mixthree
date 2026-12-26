@@ -44,6 +44,13 @@ func (a *App) startup(ctx context.Context) {
 	}
 	a.lib.add(os.Args[1:]) // Mixthree folder... imports from a terminal
 	runtime.OnFileDrop(ctx, func(_, _ int, paths []string) { a.importPaths(paths) })
+	var old []string
+	for _, t := range a.lib.all() {
+		if t.Version != analysisVersion {
+			old = append(old, t.Path)
+		}
+	}
+	a.lib.add(old)
 	go a.feedDecks()
 	go a.listenAhead()
 	go a.autosave()
@@ -333,28 +340,59 @@ func (a *App) SetBPM(id string, bpm float64) error {
 	if !(bpm >= 40 && bpm <= 240) {
 		return errors.New("le tempo doit être compris entre 40 et 240 BPM")
 	}
-	n, err := a.lib.scan(t.Path, bpm)
+	n, err := a.lib.scan(t.Path, t, bpm)
 	if err != nil {
 		return err
 	}
-	n.Added = t.Added
 	a.update(n)
 	return nil
 }
 
-// ShiftBeat moves the first downbeat by whole beats when the bar count is wrong.
-func (a *App) ShiftBeat(id string, beats int) error {
+// ShiftGrid moves the beat grid by seconds; ShiftBeat by whole beats when bars are counted wrong.
+func (a *App) ShiftGrid(id string, sec float64) error {
 	t, err := a.Track(id)
 	if err != nil {
 		return err
 	}
+	if math.IsNaN(sec) || math.IsInf(sec, 0) {
+		return errors.New("décalage invalide")
+	}
 	n := *t
-	n.Offset = math.Mod(t.Offset+float64(beats)*60/t.BPM+4*t.barDur(), t.barDur())
+	n.Fixed = true
+	n.Offset = math.Mod(t.Offset+sec, t.barDur())
+	if n.Offset < 0 {
+		n.Offset += t.barDur()
+	}
 	if last := n.Offset + float64(len(n.Bars))*n.barDur(); last > n.Duration && len(n.Bars) > 0 {
 		n.Bars = n.Bars[:len(n.Bars)-1]
 	}
 	a.update(&n)
 	return nil
+}
+
+func (a *App) ShiftBeat(id string, beats int) error {
+	t, err := a.Track(id)
+	if err != nil {
+		return err
+	}
+	return a.ShiftGrid(id, float64(beats)*60/t.BPM)
+}
+
+// SetDownbeat puts the first beat of a bar where the deck is now.
+func (a *App) SetDownbeat(i int) error {
+	var id string
+	var sec float64
+	if err := a.deck(i, func(d *Deck) {
+		if d.track != nil {
+			id, sec = d.track.ID, d.pos/sampleRate-d.track.Offset
+		}
+	}); err != nil {
+		return err
+	}
+	if id == "" {
+		return errors.New("aucun titre sur ce deck")
+	}
+	return a.ShiftGrid(id, sec)
 }
 
 func (a *App) update(t *Track) {
@@ -607,6 +645,14 @@ func (a *App) Knob(i int, name string, v float64) error {
 			d.high = clamp01(v)
 		case "filter":
 			d.filter = math.Max(-1, math.Min(1, v))
+		case "echo":
+			d.fx.echo = clamp01(v)
+		case "reverb":
+			d.fx.reverb = clamp01(v)
+		case "flanger":
+			d.fx.flanger = clamp01(v)
+		case "phaser":
+			d.fx.phaser = clamp01(v)
 		case "rate":
 			if !(a.engine.auto && i < a.engine.n) {
 				d.rate = math.Max(0.84, math.Min(1.16, v))
@@ -667,6 +713,10 @@ type DeckState struct {
 	Mid      float64 `json:"mid"`
 	High     float64 `json:"high"`
 	Filter   float64 `json:"filter"`
+	Echo     float64 `json:"echo"`
+	Reverb   float64 `json:"reverb"`
+	Flanger  float64 `json:"flanger"`
+	Phaser   float64 `json:"phaser"`
 	AutoVol  float64 `json:"autoVol"`
 	AutoLow  float64 `json:"autoLow"`
 }
@@ -696,7 +746,7 @@ func (a *App) State() State {
 	for _, d := range e.decks {
 		ds := DeckState{Pos: d.pos / sampleRate, Rate: d.rate, Playing: d.playing && !e.paused, Looping: d.looping,
 			LoopIn: d.loopIn / sampleRate, LoopLen: d.loopLen / sampleRate, LoopLeft: d.loopLeft, Level: math.Min(1, d.peak),
-			Vol: d.vol, Low: d.low, Mid: d.mid, High: d.high, Filter: d.filter, AutoVol: d.autoVol, AutoLow: d.autoLow}
+			Vol: d.vol, Low: d.low, Mid: d.mid, High: d.high, Filter: d.filter, Echo: d.fx.echo, Reverb: d.fx.reverb, Flanger: d.fx.flanger, Phaser: d.fx.phaser, AutoVol: d.autoVol, AutoLow: d.autoLow}
 		if d.track != nil {
 			ds.ID = d.track.ID
 		}

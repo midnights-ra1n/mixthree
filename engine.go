@@ -204,17 +204,22 @@ func (e *Engine) perform(a *Deck) {
 		e.handOver(b, e.tr)
 		return
 	}
+	swap := smooth((x-0.5)/beat + 0.5)
 	switch e.tr.Style {
 	case styleBlend:
-		swap := smooth((x-0.5)/beat + 0.5)
 		a.autoVol, a.autoLow = 1-smooth((x-0.6)/0.4), 1-swap
 		b.autoVol, b.autoLow = smooth(x/0.4), swap
+		a.autoEcho = 0.35 * smooth((x-0.85)/0.15)
 	case styleFilter:
-		swap := smooth((x-0.5)/beat + 0.5)
 		a.autoVol, a.autoLow, a.autoFilter = 1-smooth((x-0.5)/0.5), 1-swap, 0.8*x
 		b.autoVol, b.autoLow = smooth(x/0.5), swap
-	case styleCut:
+		a.autoEcho = 0.45 * smooth((x-0.7)/0.3)
+	case styleCut: // its echo carries over the start of the next track
 		a.autoVol, a.autoFilter = 1-0.5*x, 0.9*x
+		a.autoEcho = 0.7 * smooth((x-0.4)/0.5)
+	}
+	if e.tr.Duck { // one voice in front at a time
+		a.autoMid, b.autoMid = 1-0.45*swap, 0.55+0.45*swap
 	}
 	if e.layer != nil {
 		c := e.decks[e.deckFor(2)]

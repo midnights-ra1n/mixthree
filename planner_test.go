@@ -75,6 +75,26 @@ func TestLyricsRaiseVocalLevel(t *testing.T) {
 	}
 }
 
+func TestLeavesFromChorusToChorusWhenTracksFit(t *testing.T) {
+	song := func(id string, key int) *Track {
+		tr, _ := testTrack(id, 124, 0, key, 128)
+		for i := range tr.Bars {
+			tr.Bars[i] = Bar{Energy: 0.7, Low: 0.7, Vocal: 0.3}
+			if i%32 >= 24 { // choruses at 24, 56, 88 and 120
+				tr.Bars[i] = Bar{Energy: 0.95, Low: 0.95, Vocal: 0.4, Chorus: 1}
+			}
+		}
+		return tr
+	}
+	tr, ok := planTransition(song("a", 0), song("b", 0), nil, 0, nil, nil)
+	if !ok || !tr.Chorus || tr.AOut > 100 || tr.AOut < minPlay {
+		t.Errorf("fitting tracks: %+v chorus %v", tr.Plan, tr.Chorus)
+	}
+	if tr, _ = planTransition(song("a", 0), song("b", 6), nil, 0, nil, nil); tr.Chorus {
+		t.Error("clashing keys must not mix chorus on chorus")
+	}
+}
+
 func TestShortOutroIsLooped(t *testing.T) {
 	a, _ := testTrack("a", 124, 0, 0, 72)
 	b, _ := testTrack("b", 124, 0, 0, 72)
@@ -84,7 +104,7 @@ func TestShortOutroIsLooped(t *testing.T) {
 			a.Bars[i].Vocal = 0
 		}
 	}
-	if tr, ok := planTransition(a, b, nil, 0, nil, nil); !ok || tr.ALoop == 0 || tr.AOut < 64 {
+	if tr, ok := planTransition(a, b, nil, 0, nil, nil); !ok || tr.ALoop == 0 || tr.AOut+tr.APlay < 64 {
 		t.Errorf("expected a loop on the outro: %+v", tr.Plan)
 	}
 }
@@ -101,7 +121,7 @@ func TestRealLibrary(t *testing.T) {
 	}
 	for _, it := range planSet(orderTracks(st.Tracks, false), nil, true, nil) {
 		if n := it.Next; n != nil {
-			t.Logf("%-32.32s %5.1f %s out %4.0f/%4.0f in %3.0f %+v layer %v", it.Track.Title, it.Track.BPM, map[bool]string{true: "min", false: "maj"}[it.Track.Key >= 12], n.AStart, it.Track.Duration, n.BStart, n.Plan, n.Layer != nil)
+			t.Logf("%-32.32s %5.1f %s out %4.0f/%4.0f in %3.0f %+v layer %v chorus %v duck %v", it.Track.Title, it.Track.BPM, map[bool]string{true: "min", false: "maj"}[it.Track.Key >= 12], n.AStart, it.Track.Duration, n.BStart, n.Plan, n.Layer != nil, n.Chorus, n.Duck)
 		}
 	}
 }
